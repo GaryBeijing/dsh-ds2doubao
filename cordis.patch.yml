@@ -1,0 +1,30 @@
+- insert:
+    - id: dsh-doubao-bridge-host
+      name: '@local/dsh-doubao-bridge'
+      config:
+        stateDir: 'D:\B1_Projects\dsh-ds2doubao\state'
+        serverName: doubao
+        maxResultChars: 24000
+    - id: mcp-server-doubao
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: doubao
+        transport: stdio
+        command: 'C:\Program Files\nodejs\node.exe'
+        args:
+          - 'D:\B1_Projects\dsh-ds2doubao\server\mcp-server.mjs'
+        cwd: 'D:\B1_Projects\dsh-ds2doubao'
+        env:
+          DOUBAO_BRIDGE_STATE_DIR: 'D:\B1_Projects\dsh-ds2doubao\state'
+          DOUBAO_BRIDGE_POLL_MS: '1500'
+          DOUBAO_BRIDGE_TASK_TIMEOUT_MS: '1800000'
+          DOUBAO_BRIDGE_MAX_CONCURRENCY: '4'
+        startupTimeoutMs: 30000
+        toolCallTimeoutMs: 240000
+        toolLoading: eager
+        failOnStartupError: true
+        reconnect:
+          enabled: true
+          initialDelayMs: 500
+          maxDelayMs: 10000
+          maxAttempts: 10

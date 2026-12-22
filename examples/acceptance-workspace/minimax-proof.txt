@@ -1,0 +1,3 @@
+7*8=56
+MODEL=MiniMax M4
+EFFORT=最高

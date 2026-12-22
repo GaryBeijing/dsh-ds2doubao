@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Runtime state and local bridge artifacts (machine-local; may hold task text, tokens, logs)
+state/
+.dsh-bridge/
+
+# Logs and probe files
+*.log
+.probe-*
+
+# Test temporary files
+test/.tmp/
+*.tmp
+
+# Native helper build output (rebuild with: npm run build:native)
+bin/
+obj/
+*.pdb
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*~
