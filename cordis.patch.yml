@@ -28,7 +28,7 @@
           DOUBAO_BRIDGE_MAX_CONCURRENCY: '4'
         startupTimeoutMs: 30000
         toolCallTimeoutMs: 240000
-        # Keep the 5 bridge schemas out of untouched sessions. Agents load only
+        # Keep the 6 bridge schemas out of untouched sessions. Agents load only
         # the tools they need; server instructions and this catalog stay small.
         toolLoading: on-demand
         catalogDescriptionMaxLength: 80

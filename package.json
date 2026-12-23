@@ -31,7 +31,8 @@
     "scripts",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "README.en.md"
   ],
   "dsh": {
     "manifestVersion": 1,
