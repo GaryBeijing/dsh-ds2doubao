@@ -13,10 +13,17 @@ state/
 test/.tmp/
 *.tmp
 
-# Native helper build output (rebuild with: npm run build:native)
-bin/
+# Native helper build output. The prebuilt bin/DoubaoUi.exe is committed so a
+# Git install is self-contained; every other build output stays ignored.
+bin/*
+!bin/DoubaoUi.exe
 obj/
 *.pdb
+
+# Release artifacts are built locally and never committed
+release/
+*.tgz
+*.zip
 
 # Editor / OS noise
 .DS_Store

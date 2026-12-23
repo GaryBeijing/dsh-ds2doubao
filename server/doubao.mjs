@@ -62,6 +62,13 @@ export const MODEL_CAPABILITIES = [
     selectable_in_current_account: true,
   },
   {
+    name: 'Kimi K3.2 Flash',
+    aliases: ['kimi-k3.2-flash', 'kimik3.2flash', 'kimi k3.2 flash'],
+    default_reasoning_effort: '高',
+    reasoning_levels: ['低', '高', '最高'],
+    selectable_in_current_account: true,
+  },
+  {
     name: 'Qwen 4 Max',
     aliases: ['qwen-4-max', 'qwen4max'],
     default_reasoning_effort: '高',
@@ -231,6 +238,18 @@ export function parseModelButtonName(name) {
   return { model: raw, reasoning_effort: null, raw }
 }
 
+// The static catalog is only a routing aid; Doubao can add models at any time.
+// Recognise a selector button by its own label so an unknown current model
+// (for example a newly released one) does not block opening a new chat.
+function looksLikeModelButton(name, parsed) {
+  if (MODEL_CAPABILITIES.some(m => normalizeModelKey(m.name) === normalizeModelKey(parsed.model))) return true
+  const label = String(name || '').trim()
+  if (/^(?:发送|停止|停止生成|新对话|项目主页|更多|本地电脑|技能|全部允许|设置|收起|展开)$/.test(label)) return false
+  if (/(?:^|\s)(?:自动|低|中|高|极高|最高|low|medium|high|xhigh|max)$/i.test(label)) return true
+  if (/(?:DeepSeek|Kimi|Qwen|GLM|MiniMax|MiMo|Step|豆包|Claude|GPT|Gemini|Grok|文心|通义|智谱)/i.test(label)) return true
+  return /(?:^|\s)(?:Flash|Pro|Max|Ultra|Turbo|Lite|Mini|Plus|Air|Reasoner|v?\d+(?:\.\d+)+)(?:\s|$)/i.test(label)
+}
+
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const nowIso = () => new Date().toISOString()
 
@@ -245,60 +264,45 @@ export function buildSubagentPrompt(task, jobId, workspace, workingDirectory, ca
   const markers = markersFor(jobId)
   const directoryLine = workingDirectory ? `\n本地工作目录：${workingDirectory}` : ''
   const lines = [
-    '你是由 DeepSeek Harness（DSH）主智能体委派的子智能体。请在豆包桌面 App 的当前项目工作区中，独立完成下面的任务。',
+    '你是 DeepSeek Harness（DSH）主智能体委派的豆包子智能体。请在豆包桌面 App 当前项目中独立完成以下任务。',
     '',
     '项目工作区：' + workspace + directoryLine,
     '',
     '【任务】',
     String(task).trim(),
     '',
-    '【完成与回报协议】',
-    '1. 请实际完成上述任务，不要只给计划或示例。需要读写文件或运行代码时，请使用豆包桌面 App 提供的本地工具，在当前项目工作区内操作。',
-    '2. 完成全部工作后，用简洁的中文给出最终结果报告，只写结果和必要说明。',
+    '【完成与回执】',
+    '1. 请实际完成上述任务，不要只给计划或示例。需要读写文件或运行代码时，使用豆包桌面 App 的本地工具，在当前项目工作区内操作。',
   ]
-  if (callback?.reportPath && callback?.scriptPath) {
+  if (callback?.reportPath) {
     lines.push(
-      '3. 【主动回传，必须执行】确定最终报告正文后，先把报告正文以 UTF-8 写入下面这个文件。文件里只写报告正文，不要写 BEGIN/DONE 标记：',
-      callback.reportPath,
-      '4. 然后使用豆包桌面 App 的本地电脑终端/PowerShell 实际执行下面这条命令，把 report.txt 的内容提交给 DSH 本机回调服务：',
-      `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${callback.scriptPath}"`,
-      '   必须真正运行该命令，不能只复述命令或假装运行。脚本成功时会打印包含 "ok":true 的 JSON；若失败，检查 report.txt 是否为非空 UTF-8 文件后重试一次。',
-      '5. 回传成功后，仍然把同样的报告正文放在最终回复的下面两个标记之间；两个标记都要逐字符原样输出，各占一行，不要改写、加粗、加代码块、翻译或省略。',
+      '2. 全部工作完成后，将最终结果报告以 UTF-8 一次性写入下面文件（路径原样使用，只写一次；内容完整后再保存；只写报告正文，不要写占位符、标记或额外说明）：',
+      `\`${callback.reportPath}\``,
+      '3. 写完后最终回复只需一句简短确认（如“已完成，报告已写入 report.txt”），不要复述报告全文，也不要在终端运行回调脚本。DSH 桥接会自动读取 report.txt 并回传结果。',
     )
   } else {
-    lines.push('3. 最终回复必须把报告正文放在下面两个标记之间；两个标记都要逐字符原样输出，各占一行，不要改写、加粗、加代码块、翻译或省略。')
+    lines.push(
+      '2. 全部工作完成后，将最终结果报告放在下面两个标记之间；两个标记都要逐字符原样输出，各占一行，不要改写、加粗、加代码块、翻译或省略。',
+      markers.begin,
+      '这里替换为你的最终结果报告',
+      markers.end,
+      `3. ${markers.end} 只能作为最终回复的最后一行出现一次；在这之前不要输出它。`,
+    )
   }
-  lines.push(
-    markers.begin,
-    '这里替换为你的最终结果报告',
-    markers.end,
-    `6. ${markers.end} 只能作为最终回复的最后一行出现一次；在这之前不要输出它。`,
-  )
   return lines.join('\n')
 }
 
-// ASCII-only Windows PowerShell 5.1 script generated per job in the project
-// working directory. Doubao runs it after writing report.txt. curl.exe posts
-// that file to the job-scoped callback capability URL.
-export function buildCallbackScript(endpoint) {
-  if (!/^http:\/\/127\.0\.0\.1:\d+\/callback\/[A-Za-z0-9_-]+$/.test(endpoint || '')) {
-    throw new Error('buildCallbackScript: expected a loopback job callback URL')
+// Only the bridge itself posts report.txt now. Keep the endpoint check strict:
+// a tampered jobs.json must not be able to turn a report into an arbitrary
+// outbound upload or hit anything except a job-scoped callback capability.
+export function assertLoopbackCallbackEndpoint(endpoint) {
+  let url
+  try { url = new URL(String(endpoint || '')) } catch {}
+  if (!url || url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port ||
+    !/^\/callback\/[A-Za-z0-9_-]+$/.test(url.pathname) || url.search || url.hash || url.username || url.password) {
+    throw new Error('回调地址无效：只允许 http://127.0.0.1:<端口>/callback/<job令牌>')
   }
-  return [
-    "$ErrorActionPreference = 'Stop'",
-    "$reportPath = Join-Path $PSScriptRoot 'report.txt'",
-    "if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) { throw 'DSH callback: report.txt not found' }",
-    '$text = [System.IO.File]::ReadAllText($reportPath, [System.Text.Encoding]::UTF8)',
-    "if ([string]::IsNullOrWhiteSpace($text)) { throw 'DSH callback: report.txt is empty' }",
-    '$json = @{ output = $text } | ConvertTo-Json -Compress',
-    "$payloadPath = Join-Path $PSScriptRoot 'payload.json'",
-    "[System.IO.File]::WriteAllText($payloadPath, $json, (New-Object System.Text.UTF8Encoding($false)))",
-    `$url = '${endpoint}'`,
-    "$response = & curl.exe --silent --show-error --fail-with-body --retry 5 --retry-delay 1 --retry-all-errors --max-time 15 --header 'Content-Type: application/json; charset=utf-8' --data-binary ('@' + $payloadPath) $url",
-    "if ($LASTEXITCODE -ne 0) { throw \"DSH callback failed with curl exit code $LASTEXITCODE\" }",
-    'Write-Output $response',
-    '',
-  ].join('\r\n')
+  return url.href
 }
 
 // Visible textual content in document order. Markdown bullets in a Doubao
@@ -324,11 +328,13 @@ export function visibleTextNodes(snapshot) {
 // generated final report does not contain these instructions.
 export function isPromptEchoText(text) {
   return typeof text === 'string' && (
-    text.includes('主智能体委派的子智能体') ||
+    text.includes('主智能体委派的') ||
     text.includes('完成与回报协议') ||
+    text.includes('完成与回执') ||
     text.includes('逐字符原样输出') ||
     text.includes('最终回复的最后一行出现一次') ||
-    text.includes('这里替换为你的最终结果报告')
+    text.includes('这里替换为你的最终结果报告') ||
+    text.includes('DSH 桥接会自动读取 report.txt')
   )
 }
 
@@ -374,7 +380,31 @@ function readJson(file, fallback) {
 
 function truncate(text, max = 24000) {
   if (typeof text !== 'string') return text
-  return text.length <= max ? text : `${text.slice(0, max)}\n…（内容过长，已截断；完整内容请查看豆包 App 的当前项目对话）`
+  return text.length <= max ? text : `${text.slice(0, max)}\n…（内容过长，已截断）`
+}
+
+// A report is ready only after its size and mtime have stayed unchanged for a
+// short window and a read confirms the same version is still on disk. This lets
+// Doubao write the report just once while the bridge waits out partial writes.
+export function readStableReport(file, previous = null, { now = Date.now(), stableMs = 1200 } = {}) {
+  let stat
+  try { stat = fs.statSync(file) } catch { return { ready: false, next: null } }
+  if (!stat.isFile() || stat.size <= 0) return { ready: false, next: null }
+  const signature = `${stat.size}:${stat.mtimeMs}`
+  if (!previous || previous.signature !== signature) return { ready: false, next: { signature, since: now } }
+  if (now - previous.since < stableMs) return { ready: false, next: previous }
+  let text
+  let after
+  try {
+    text = fs.readFileSync(file, 'utf8')
+    after = fs.statSync(file)
+  } catch {
+    return { ready: false, next: null }
+  }
+  if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) return { ready: false, next: null }
+  text = text.replace(/^\uFEFF/, '')
+  if (!text.trim()) return { ready: false, next: null }
+  return { ready: true, text, signature, next: previous }
 }
 
 export class DoubaoDriver {
@@ -383,6 +413,8 @@ export class DoubaoDriver {
     pollMs = Number(process.env.DOUBAO_BRIDGE_POLL_MS || 1500),
     taskTimeoutMs = Number(process.env.DOUBAO_BRIDGE_TASK_TIMEOUT_MS || 30 * 60 * 1000),
     maxConcurrent = Number(process.env.DOUBAO_BRIDGE_MAX_CONCURRENCY || 4),
+    reportStableMs = Number(process.env.DOUBAO_BRIDGE_REPORT_STABLE_MS || 1200),
+    fetchImpl = (...args) => fetch(...args),
     ui = new DoubaoUi(),
     logger = (...args) => console.error('[doubao]', ...args),
   } = {}) {
@@ -392,6 +424,8 @@ export class DoubaoDriver {
     this.pollMs = Math.max(100, pollMs)
     this.taskTimeoutMs = Math.max(5000, taskTimeoutMs)
     this.maxConcurrent = Math.max(1, Math.min(32, Math.floor(Number.isFinite(maxConcurrent) ? maxConcurrent : 4)))
+    this.reportStableMs = Math.max(50, Number.isFinite(reportStableMs) ? reportStableMs : 1200)
+    this.fetchImpl = fetchImpl
     this.ui = ui
     this.logger = logger
     fs.mkdirSync(this.stateDir, { recursive: true })
@@ -411,6 +445,20 @@ export class DoubaoDriver {
 
   saveWorkspaces() {
     atomicWrite(this.workspacesFile, JSON.stringify(this.workspaces, null, 2))
+  }
+
+  rememberedWorkspaceFor(directory) {
+    if (!directory) return null
+    const normalize = value => path.resolve(value).replace(/[\\/]+$/, '').toLowerCase()
+    let wanted
+    try { wanted = normalize(directory) } catch { return null }
+    for (const [name, saved] of Object.entries(this.workspaces)) {
+      if (typeof saved === 'string' && normalize(saved) === wanted) return name
+    }
+    for (const job of Object.values(this.jobs)) {
+      if (typeof job?.working_directory === 'string' && job.workspace && normalize(job.working_directory) === wanted) return job.workspace
+    }
+    return null
   }
 
   // Serialize only the foreground-looking UI preparation steps (opening a new
@@ -495,8 +543,7 @@ export class DoubaoDriver {
       const nb = snapshot.nodes.find(n => n.id === np.id)
       const parsed = parseModelButtonName(nb.name)
       if (!parsed) continue
-      const known = MODEL_CAPABILITIES.find(m => normalizeModelKey(m.name) === normalizeModelKey(parsed.model))
-      if (known) return { button: nb, selection: parsed }
+      if (looksLikeModelButton(nb.name, parsed)) return { button: nb, selection: parsed }
     }
     return null
   }
@@ -645,17 +692,14 @@ export class DoubaoDriver {
         ...entry,
         listed_in_menu: advertised.includes(entry.name),
       })),
-      advertised_models: advertised,
-      menu_items_scanned: advertised.length,
-      menu_scroll_pages_scanned: 0,
       default_policy: {
         ...DEFAULT_MODEL_POLICY,
         current_default_model: defaultPreference.model,
         current_default_reasoning_effort: defaultPreference.reasoning_effort,
         fallback_active: defaultPreference.fallback,
-        note: '未指定 model 时使用 current_default_model；未指定强度时 DeepSeek Flash 用“高”，回退“自动”时不设思考等级。',
+        note: '未指定 model 时使用 current_default_model；Flash 默认“高”，回退“自动”时不设强度。',
       },
-      note: '模型和思考强度由豆包桌面当前菜单的一次 RawView 快照动态读取（含屏外选项），不滚动、不激活窗口；实际选择后还会读取输入框旁的选择器文本再次确认。',
+      note: '由豆包当前菜单单次 RawView 快照读取（含屏外项），不滚动、不激活窗口；实际选择后再以输入框旁的选择器核验。',
     }
   }
 
@@ -809,18 +853,59 @@ export class DoubaoDriver {
   }
 
   // Paste Unicode text through Chromium's own right-click context menu. The
-  // right-click and the menu command both work through posted messages/UIA
-  // there without activating the window or moving the system pointer.
-  async pasteViaContextMenu(elementId, text) {
-    await this.ui.setClipboard(text)
-    await sleep(120)
-    await this.ui.bgRightClick(elementId)
-    const { value: pasteItem } = await this.waitUntil('右键菜单出现“粘贴”', s =>
-      s.nodes.find(n => n.type === 'MenuItem' && !n.offscreen && n.enabled && typeof n.name === 'string' && n.name.startsWith('粘贴')),
-    { timeoutMs: 6000, intervalMs: 300 })
-    await this.ui.invoke(pasteItem.id)
-    await sleep(350)
-    return await this.snapshot()
+  // right-click and the menu command work through posted messages/UIA without
+  // activating the window, but the menu is a real on-screen popup: if the user
+  // clicks anywhere else it closes before "粘贴" can be invoked. Retry the
+  // whole right-click sequence instead of letting one such click fail the task.
+  // Keep using the original element id on retries so we never silently switch
+  // to a different conversation/composer if the user changed the view.
+  async pasteViaContextMenu(elementId, text, { attempts = 4, retryDelayMs = 250, pollDelayMs = 120 } = {}) {
+    let lastError = null
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      let menuSeen = false
+      try {
+        await this.ui.setClipboard(text)
+        await sleep(120)
+        await this.ui.bgRightClick(elementId)
+        let pasteItem = null
+        let readError = null
+        // bgRightClick already waits for the popup to render. A UIA snapshot is
+        // not cheap, so two checks are enough: one to see the popup and one to
+        // confirm it was dismissed by an external click. Retry promptly rather
+        // than waiting out a long generic timeout.
+        for (let poll = 0; poll < 2 && !pasteItem; poll++) {
+          try {
+            const snapshot = await this.snapshot()
+            pasteItem = snapshot.nodes.find(n => n.type === 'MenuItem' && !n.offscreen && n.enabled && typeof n.name === 'string' && n.name.startsWith('粘贴')) || null
+          } catch (error) {
+            readError = error
+          }
+          if (pasteItem) menuSeen = true
+          if (!pasteItem) await sleep(pollDelayMs)
+        }
+        if (!pasteItem) {
+          throw new Error(`右键菜单未出现或已被外部点击关闭${readError ? `（${readError.message}）` : ''}`)
+        }
+        await this.ui.invoke(pasteItem.id)
+        await sleep(350)
+        return await this.snapshot()
+      } catch (error) {
+        lastError = error
+        this.logger(`后台粘贴第 ${attempt}/${attempts} 次失败（右键菜单可能被外部点击关闭）：${error.message}`)
+        // Best-effort cleanup: if the menu is somehow still open, close it
+        // before reopening, otherwise the next right-click might toggle it shut.
+        if (menuSeen) {
+          try {
+            const stale = await this.snapshot()
+            if (stale.nodes.some(n => n.type === 'MenuItem' && !n.offscreen && typeof n.name === 'string' && n.name.startsWith('粘贴'))) {
+              await this.closeModelMenus()
+            }
+          } catch {}
+        }
+        if (attempt < attempts) await sleep(retryDelayMs)
+      }
+    }
+    throw new Error(`后台粘贴连续 ${attempts} 次未成功（右键粘贴菜单可能被外部点击关闭）：${lastError?.message || '未知原因'}`)
   }
 
   composerDraftText(snapshot, composer) {
@@ -1035,12 +1120,16 @@ export class DoubaoDriver {
     return truncate(full.slice(Math.max(0, endIndex - 3000), endIndex).trim())
   }
 
-  // Reserve a single-job callback capability with the DSH Host plugin and
-  // generate the tiny sender that Doubao itself can run with local tools.
+  // Reserve a single-job callback capability with the DSH Host plugin. The
+  // bridge watcher reads report.txt and POSTs it itself, so Doubao only has to
+  // write the report once and no callback capability enters the prompt or a
+  // project-local script.
   async prepareDirectCallback(job, directory) {
     if (!directory) return null
     const resolved = path.resolve(directory)
     fs.mkdirSync(resolved, { recursive: true })
+    const outboxDir = path.join(resolved, '.dsh-bridge', job.job_id)
+    const reportPath = path.join(outboxDir, 'report.txt')
     let bridge = null
     for (let i = 0; i < 40; i++) {
       try {
@@ -1062,6 +1151,7 @@ export class DoubaoDriver {
           job_id: job.job_id,
           workspace: job.workspace,
           working_directory: resolved,
+          report_path: reportPath,
           ttl_ms: this.taskTimeoutMs + 5 * 60 * 1000,
         }),
         signal: AbortSignal.timeout(5000),
@@ -1076,26 +1166,22 @@ export class DoubaoDriver {
       this.logger('Host 未批准本机回调能力，退回 UI 监视回传：' + (prepared?.error || `HTTP ${response.status}`))
       return null
     }
-    const outboxDir = path.join(resolved, '.dsh-bridge', job.job_id)
     fs.mkdirSync(outboxDir, { recursive: true })
-    const reportPath = path.join(outboxDir, 'report.txt')
-    const scriptPath = path.join(outboxDir, 'complete.ps1')
-    fs.writeFileSync(scriptPath, buildCallbackScript(prepared.endpoint), 'utf8')
-    this.logger(`已为 ${job.job_id} 准备主动回调脚本：${scriptPath}`)
+    this.logger(`已为 ${job.job_id} 准备自动回写路径：${reportPath}`)
     return {
       mode: 'direct',
       endpoint: prepared.endpoint,
       expires_at: prepared.expires_at,
       report_path: reportPath,
-      script_path: scriptPath,
       outbox_dir: outboxDir,
     }
   }
 
   async submitTask(job) {
-    const markers = markersFor(job.job_id)
+    const reportPath = job.callback?.report_path ||
+      (job.callback?.outbox_dir ? path.join(job.callback.outbox_dir, 'report.txt') : null)
     const callback = job.callback?.mode === 'direct'
-      ? { reportPath: job.callback.report_path, scriptPath: job.callback.script_path }
+      ? { reportPath }
       : null
     const fullPrompt = buildSubagentPrompt(job.prompt, job.job_id, job.workspace, job.working_directory, callback)
     let snapshot = await this.snapshot()
@@ -1181,8 +1267,16 @@ export class DoubaoDriver {
     this.assertCanStartTask()
     workspace = String(workspace || '').trim()
     prompt = String(prompt || '').trim()
-    if (!workspace) throw new Error('workspace 不能为空')
     if (!prompt) throw new Error('prompt 不能为空')
+    if (!workspace) {
+      if (!workingDirectory) throw new Error('workspace 不能为空；若只传 working_directory，它必须已对应一个已记录的豆包工作区。')
+      if (!path.isAbsolute(workingDirectory)) throw new Error('working_directory 必须是本机绝对路径')
+      const remembered = this.rememberedWorkspaceFor(workingDirectory)
+      if (!remembered) {
+        throw new Error(`未指定 workspace，且 working_directory「${workingDirectory}」尚未对应任何豆包工作区。首次创建新项目时请同时传 workspace 名称与 working_directory。`)
+      }
+      workspace = remembered
+    }
     if (workspace.length > 80) throw new Error('工作区名称过长（最多 80 个字符）')
     const effortA = normalizeReasoningInput(reasoningEffort)
     const effortB = normalizeReasoningInput(thinkingLevel)
@@ -1283,7 +1377,7 @@ export class DoubaoDriver {
         }
       }
       if (!this.directCallbackMode(job) && this.activeJobs().some(j => j.job_id !== jobId)) {
-        throw new Error('无法为本次任务准备任务专属的主动回调脚本，而且已有其它豆包任务在执行。并发任务必须使用独立 HTTP 回调（direct 模式）避免界面监视串话；请确认工作目录存在且可写后重试。')
+        throw new Error('无法为本次任务准备专属的本机自动回写通道，而且已有其它豆包任务在执行。并发任务必须使用 direct 模式避免界面监视串话；请确认工作目录存在且可写后重试。')
       }
       const { baseline, sentAt } = await this.submitTask(job)
       job.baseline = baseline
@@ -1301,17 +1395,14 @@ export class DoubaoDriver {
         workspace,
         working_directory: job.working_directory,
         created_workspace: job.created_workspace,
-        sent_at: job.sent_at,
         model: job.model,
         reasoning_effort: job.reasoning_effort,
         callback_mode: direct ? 'direct' : 'ui_monitor',
-        callback_script: direct ? job.callback.script_path : null,
         active_jobs: activeCount,
         max_concurrency: this.maxConcurrent,
-        completion_marker: markersFor(jobId).end,
         notification: direct
-          ? `已给豆包下发本次任务专属的本机回调脚本；豆包完成后会主动把最终报告 POST 到 127.0.0.1 回调服务，Host 立即注入并唤醒本 DSH 会话。当前共有 ${activeCount}/${this.maxConcurrent} 个任务在途；可以继续对同一或其它工作区提交新任务，直到上限。现在不要轮询或重复提交；可以结束当前回复等待通知，或用 get_task_status 查询。`
-          : '本次未找到可用于写入回调文件的项目目录，因此使用界面监视：豆包完成后，桥接通过 Host 插件把结果注入并唤醒本 DSH 会话。现在不要轮询或重复提交。',
+          ? `已提交；当前在途 ${activeCount}/${this.maxConcurrent}。豆包写完 report.txt 后桥接会自动回传并注入本会话。无需轮询或重复提交；可继续其它工作或结束本轮等待通知。`
+          : '已提交；当前使用界面监视兜底，任务完成前不要并发提交其它任务。完成后会自动注入本会话，无需轮询或重复提交。',
       }
       })
     } catch (error) {
@@ -1383,7 +1474,7 @@ export class DoubaoDriver {
     return true
   }
 
-  async getTaskStatus(jobId) {
+  async getTaskStatus(jobId, { includeResult = false } = {}) {
     this.ensureResumed()
     const job = this.getJob(String(jobId || '').trim())
     if (job.status === 'running') {
@@ -1398,7 +1489,14 @@ export class DoubaoDriver {
         void this.watchJob(job.job_id)
       }
     }
-    return this.publicJob(job)
+    const status = this.publicJob(job)
+    const hasResult = typeof status.result === 'string'
+    const injected = status.notified || status.notification_state === 'delivered' || status.notification_state === 'queued'
+    status.result_available = hasResult
+    status.result_chars = hasResult ? status.result.length : null
+    status.report_path = job.callback?.report_path || null
+    if (hasResult && injected && !includeResult) status.result = null
+    return status
   }
 
   async watchJob(jobId) {
@@ -1416,13 +1514,21 @@ export class DoubaoDriver {
     }
   }
 
-  // Direct-callback jobs are conversation-independent: Doubao runs
-  // report.txt => complete.ps1 => Host /callback, and Host writes a receipt
-  // into host-delivered.json. Several such jobs can run in parallel in
+  // Direct jobs are conversation-independent: Doubao only writes report.txt.
+  // This bridge process waits for the file to settle, POSTs it once to the
+  // job-scoped Host callback capability, then waits for Host's delivery
+  // receipt in host-delivered.json. Several such jobs can run in parallel in
   // different conversations of the same project without reading the screen.
   async watchDirectJob(jobId) {
     const job = this.jobs[jobId]
     const deadline = Date.now() + this.taskTimeoutMs
+    const reportPath = job.callback?.report_path ||
+      (job.callback?.outbox_dir ? path.join(job.callback.outbox_dir, 'report.txt') : null)
+    let reportTracker = null
+    let reportAccepted = false
+    let uploadFailures = 0
+    let nextUploadAt = 0
+    let lastProblem = null
     try {
       while (Date.now() < deadline) {
         const record = this.readHostDelivered(jobId)
@@ -1432,10 +1538,40 @@ export class DoubaoDriver {
           }
           return
         }
+        const now = Date.now()
+        if (reportPath && !reportAccepted) {
+          const candidate = readStableReport(reportPath, reportTracker, { now, stableMs: this.reportStableMs })
+          reportTracker = candidate.next
+          if (candidate.ready && now >= nextUploadAt) {
+            try {
+              const endpoint = assertLoopbackCallbackEndpoint(job.callback?.endpoint)
+              const response = await this.fetchImpl(endpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json; charset=utf-8' },
+                body: JSON.stringify({ output: candidate.text }),
+                signal: AbortSignal.timeout(15000),
+              })
+              let body = null
+              try { body = await response.json() } catch {}
+              if (!response.ok || !body?.ok) {
+                throw new Error(`HTTP ${response.status}${body?.error ? `: ${body.error}` : ''}`)
+              }
+              reportAccepted = true
+              lastProblem = null
+              this.logger(`任务 ${jobId} 的 report.txt 已自动回传 Host（${candidate.text.length} 字符）；等待注入回执。`)
+            } catch (error) {
+              uploadFailures++
+              lastProblem = `自动回传报告失败：${error.message}`
+              nextUploadAt = Date.now() + Math.min(10000, 1000 * 2 ** Math.min(uploadFailures - 1, 3))
+              this.logger(`任务 ${jobId} 自动回传报告失败（第 ${uploadFailures} 次），稍后重试：${error.message}`)
+            }
+          }
+        }
         await sleep(Math.min(500, this.pollMs))
       }
       job.status = 'timed_out'
-      job.error = `等待豆包主动回调超过 ${Math.round(this.taskTimeoutMs / 1000)} 秒；未收到该任务的 /callback/<job令牌> 回传，可能是豆包未写出 report.txt、脚本执行失败或任务尚未完成。`
+      job.error = `等待豆包完成超过 ${Math.round(this.taskTimeoutMs / 1000)} 秒；未收到该任务的回调投递回执，可能是豆包未写出 report.txt、文件长时间为空或未稳定、任务尚未完成，或本机回传失败。` +
+        (lastProblem ? ` ${lastProblem}` : '')
       job.completed_at = null
       job.result = null
       job.updated_at = nowIso()
@@ -1536,6 +1672,7 @@ export class DoubaoDriver {
       status: job.status,
       workspace: job.workspace,
       working_directory: job.working_directory ?? null,
+      report_path: job.callback?.report_path ?? null,
       result: job.result ?? null,
       error: job.error ?? null,
       completed_at: job.completed_at ?? job.updated_at,

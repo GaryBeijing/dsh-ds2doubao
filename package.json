@@ -2,13 +2,24 @@
   "name": "@local/dsh-doubao-bridge",
   "version": "0.1.0",
   "private": true,
-  "description": "Drive the local Doubao desktop app as a DSH sub-agent through MCP, with automatic workspace routing, DeepSeek Flash-high default model policy, parallel project conversations, a “豆包任务” session activity badge in the DSH header, and completion notifications injected back into DSH.",
+  "description": "Drive the local Windows Doubao desktop app as a DSH sub-agent through MCP: automatic workspace routing and reuse by recorded directory, DeepSeek Flash-high default model policy, parallel project conversations, direct report.txt writeback watched and posted back by the bridge, a “豆包任务” session activity badge in the DSH header, and completion notifications injected back into DSH.",
+  "icon": "./icon.svg",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GaryBeijing/dsh-ds2doubao.git"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4",
+    "node": ">=22.0.0"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "files": [
     "index.js",
@@ -17,14 +28,18 @@
     "server",
     "native",
     "bin/DoubaoUi.exe",
+    "scripts",
     "locale/*.json",
-    "docs",
     "icon.svg",
     "README.md"
   ],
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
-      "patch": "./cordis.patch.yml"
+      "patch": "./cordis.patch.yml",
+      "platforms": [
+        "win32"
+      ]
     },
     "client": {
       "platform": "web",

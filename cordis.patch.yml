@@ -1,27 +1,37 @@
+# Portable bundle layer for DSH 0.3.0-rc.4.
+# Paths are resolved at load time from the installed package itself (through the
+# profile's module resolution baseUrl), so the same bundle works when it is
+# linked from a local checkout, installed from a Git URL, installed from the
+# npm tarball, or selected from an extracted local directory.
+# Set DOUBAO_BRIDGE_NODE to point at a different node.exe when needed.
+
 - insert:
     - id: dsh-doubao-bridge-host
       name: '@local/dsh-doubao-bridge'
       config:
-        stateDir: 'D:\B1_Projects\dsh-ds2doubao\state'
+        stateDir: !!js 'process.getBuiltinModule("node:path").join(process.getBuiltinModule("node:path").dirname(process.getBuiltinModule("node:module").createRequire(baseUrl).resolve("@local/dsh-doubao-bridge/package.json")), "state")'
         serverName: doubao
-        maxResultChars: 24000
+        maxResultChars: 8000
     - id: mcp-server-doubao
       name: '@deepseek-ai/dsh-mcp-client'
       config:
         serverName: doubao
         transport: stdio
-        command: 'C:\Program Files\nodejs\node.exe'
+        command: !!js 'process.env.DOUBAO_BRIDGE_NODE || (process.getBuiltinModule("node:fs").existsSync("C:/Program Files/nodejs/node.exe") ? "C:/Program Files/nodejs/node.exe" : "node")'
         args:
-          - 'D:\B1_Projects\dsh-ds2doubao\server\mcp-server.mjs'
-        cwd: 'D:\B1_Projects\dsh-ds2doubao'
+          - !!js 'process.getBuiltinModule("node:path").join(process.getBuiltinModule("node:path").dirname(process.getBuiltinModule("node:module").createRequire(baseUrl).resolve("@local/dsh-doubao-bridge/package.json")), "server", "mcp-server.mjs")'
+        cwd: !!js 'process.getBuiltinModule("node:path").dirname(process.getBuiltinModule("node:module").createRequire(baseUrl).resolve("@local/dsh-doubao-bridge/package.json"))'
         env:
-          DOUBAO_BRIDGE_STATE_DIR: 'D:\B1_Projects\dsh-ds2doubao\state'
+          DOUBAO_BRIDGE_STATE_DIR: !!js 'process.getBuiltinModule("node:path").join(process.getBuiltinModule("node:path").dirname(process.getBuiltinModule("node:module").createRequire(baseUrl).resolve("@local/dsh-doubao-bridge/package.json")), "state")'
           DOUBAO_BRIDGE_POLL_MS: '1500'
           DOUBAO_BRIDGE_TASK_TIMEOUT_MS: '1800000'
           DOUBAO_BRIDGE_MAX_CONCURRENCY: '4'
         startupTimeoutMs: 30000
         toolCallTimeoutMs: 240000
-        toolLoading: eager
+        # Keep the 5 bridge schemas out of untouched sessions. Agents load only
+        # the tools they need; server instructions and this catalog stay small.
+        toolLoading: on-demand
+        catalogDescriptionMaxLength: 80
         failOnStartupError: true
         reconnect:
           enabled: true

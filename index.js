@@ -84,26 +84,21 @@ export function summarizeTaskTitle(prompt, fallback = '豆包任务') {
   return title || fallback
 }
 
-function completionText(payload, owner, serverName) {
+function completionText(payload, owner) {
   const status = payload.status
   const completed = status === 'completed'
   const title = completed
     ? '[豆包子智能体任务完成通知]'
     : '[豆包子智能体任务异常通知]'
-  const lines = [
-    title,
-    '来源：本机豆包桌面 App（经 dsh-doubao-bridge MCP 桥接回传）',
-    `任务 ID：${payload.job_id}`,
-    `工作区：${payload.workspace || owner.workspace || '未记录'}`,
-  ]
+  const workspace = payload.workspace || owner?.workspace
+  const lines = [title, `任务 ID：${payload.job_id}`, `状态：${status}`]
+  if (workspace) lines.push(`工作区：${workspace}`)
   if (payload.working_directory) lines.push(`工作目录：${payload.working_directory}`)
-  lines.push(`状态：${status}`)
-  if (payload.via === 'doubao_callback') lines.push('回传方式：豆包主动调用本机回调服务')
+  if (payload.report_path) lines.push(`报告文件：${payload.report_path}`)
   if (!completed && payload.error) lines.push(`异常说明：${payload.error}`)
   lines.push('', completed ? '豆包最终报告：' : '豆包对话中最后可见的内容（可能不是完整结果）：')
   lines.push(payload.result || '（没有可读正文）')
-  lines.push('', `如需复核，可调用 mcp__${serverName}__get_task_status，job_id 为 ${payload.job_id}。`)
-  if (!completed) lines.push('请先检查豆包 App 中的会话和文件状态，再决定如何继续或重试，不要直接假定任务成功。')
+  if (!completed) lines.push('', '请先检查豆包 App 中的会话和文件状态，再决定如何继续或重试，不要直接假定任务成功。')
   return lines.join('\n')
 }
 
@@ -113,7 +108,7 @@ export function apply(ctx, rawConfig = {}) {
   const serverName = config.serverName || 'doubao'
   const prefix = `mcp__${serverName}__`
   const delegateToolName = `${prefix}delegate_task`
-  const maxResultChars = Math.max(1000, Number(config.maxResultChars) || 24000)
+  const maxResultChars = Math.max(1000, Number(config.maxResultChars) || 8000)
   fs.mkdirSync(stateDir, { recursive: true })
   const bridgeFile = path.join(stateDir, 'bridge.json')
   const ownersFile = path.join(stateDir, 'host-owners.json')
@@ -212,7 +207,7 @@ export function apply(ctx, rawConfig = {}) {
   const deliver = (payload, owner) => {
     const agent = ctx.agents.get(owner.sessionId)
     if (!agent) return false
-    const text = completionText(payload, owner, serverName)
+    const text = completionText(payload, owner)
     const messageId = randomUUID()
     // steer() wakes an idle agent like followup, but for a running agent it
     // enters the next-step inbox instead of the next-turn queue. That lets a
@@ -232,6 +227,7 @@ export function apply(ctx, rawConfig = {}) {
       workspace: payload.workspace || owner.workspace || null,
       via: payload.via || 'mcp_monitor',
       messageId,
+      reportPath: payload.report_path ?? null,
       // The MCP-side direct-callback watcher reads this receipt from the
       // shared state directory to finalize jobs independently of the UI.
       result: payload.result ?? null,
@@ -291,6 +287,7 @@ export function apply(ctx, rawConfig = {}) {
     status: 'completed',
     workspace: record.workspace ?? owners[record.jobId]?.workspace ?? null,
     working_directory: record.working_directory ?? null,
+    report_path: record.report_path ?? null,
     result: output,
     error: null,
     completed_at: nowIso(),
@@ -435,6 +432,7 @@ export function apply(ctx, rawConfig = {}) {
           expiresAt: now + ttl,
           workspace: limited(incoming.workspace, 200),
           working_directory: limited(incoming.working_directory, 1000),
+          report_path: limited(incoming.report_path, 1000),
         }
         saveCallbacks()
         const expiresAt = new Date(now + ttl).toISOString()
@@ -456,6 +454,7 @@ export function apply(ctx, rawConfig = {}) {
         status: incoming.status,
         workspace: limited(incoming.workspace, 200),
         working_directory: limited(incoming.working_directory, 1000),
+        report_path: limited(incoming.report_path, 1000),
         result: limited(incoming.result, maxResultChars),
         error: limited(incoming.error, 2000),
         completed_at: limited(incoming.completed_at, 100),

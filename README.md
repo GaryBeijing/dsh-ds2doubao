@@ -2,15 +2,16 @@
 
 让 **DeepSeek Harness（DSH）通过 MCP 调用本机 Windows 豆包桌面 App 当子智能体干活**，并在豆包完成后把结果注入回发起委派的 DSH 会话。
 
-这不是豆包官方 API，也不是把豆包模型接到 DSH 的模型列表；它是本机桌面自动化桥：DSH 主智能体调用 MCP 工具，桥接在豆包 App 里创建/打开项目工作区、写入提示词、发送。**豆包完成后会主动运行工作目录里的回调脚本，把最终报告 POST 到 DSH 启动的 127.0.0.1 服务，由服务把报告注入原会话并唤醒 DSH。**
+这不是豆包官方 API，也不是把豆包模型接到 DSH 的模型列表；它是本机桌面自动化桥：DSH 主智能体调用 MCP 工具，桥接在豆包 App 里创建/打开项目工作区、写入提示词、发送。**豆包完成后只需把最终报告写入工作目录的 `.dsh-bridge\<job_id>\report.txt`；桥接进程监听到文件稳定后由自己 POST 到 DSH 启动的 127.0.0.1 服务，由服务把报告注入原会话并唤醒 DSH。**
 
 ## 当前状态
 
 - 已安装到 DSH `desktop` profile，bundle 名为 `@local/dsh-doubao-bridge`，安装结果 `application: applied`。
-- DSH 已发现 5 个 `mcp__doubao__*` 工具，见下文。
-- 已用真实豆包 App 端到端验证：创建项目工作区、附加本地目录、写入项目指令、**选择模型与思考强度**、发送任务、豆包读写工作区文件、**豆包主动调用本机服务回传报告**、服务自动注入 DSH 上下文并唤醒会话。界面监视兜底与去重也已验证。
+- 公开源码仓库：<https://github.com/GaryBeijing/dsh-ds2doubao>（PUBLIC，默认分支 `main`）。仓库按 DSH `0.3.0-rc.4` 官方 bundle 格式声明元数据，并跟踪预编译的 `bin/DoubaoUi.exe`；本地发布产物在 `release/`（已忽略，不入库）。
+- DSH 已按需接入 5 个 `mcp__doubao__*` 工具：未使用时不向模型发送完整 schema，调用前用 `mcp__doubao__load_tools` 加载（通常只需加载 `delegate_task`）。精简后的说明与目录只在需要时付出成本，见下文“Token 用量优化”。
+- 已用真实豆包 App 端到端验证：创建项目工作区、附加本地目录、写入项目指令、**选择模型与思考强度**、发送任务、豆包读写工作区文件、**桥接读取 `report.txt` 并自动回传报告**、服务自动注入 DSH 上下文并唤醒会话。界面监视兜底与去重也已验证。
 - **同一豆包项目多对话并发已实测**：默认最多同时执行 **4** 个豆包子任务（可通过环境变量调高，最高 32）；每个任务独立新对话、独立 job_id、独立 HTTP 回调与独立 DSH 通知。2026-12-22 真实四路并行一次通过，四个任务都进入了 `running`，各自在发送后约 72–86 秒完成且报告/文件没有串话。验收记录见末尾第 16 项。
-- **插件说明启用工作区自动路由**：用户未主动指定工作区时，模型会先查看已有项目，明显相关则复用，否则自行命名并选择一个安全的本机目录传给 `delegate_task` 自动创建；不会默认反问工作区选择。详见下方“未指定工作区”说明。
+- **工作区自动路由**：用户未主动指定工作区时，模型不需要反问或强制预查。只传 `working_directory` 且命中已记录目录时自动复用其工作区；全新项目由模型起简洁名称并同时传 `workspace + working_directory`；行为见下方说明。
 - **默认模型策略已启用**：用户未指定模型时优先选择 DeepSeek Flash（`DeepSeek V4.1 Flash`）并设思考强度 `高`；菜单没有可用 DeepSeek Flash 时回退 `自动`，回退不设思考等级。真实 job `dbj_94ea15522f85ba78` 已从原先的 `豆包 2.1 Lite / 低` 自动切到 `DeepSeek V4.1 Flash / 高` 并完成回传，见末尾第 17 项。
 - **`list_models` 读取模型列表不再闪前台**：原先每翻一页调用一次 UIA `ScrollPattern.SetScrollPercent`，多页会多次短暂激活再归还；现在改读豆包 RawView 一次快照中的完整虚拟菜单（含 `offscreen: true` 的屏外项），全程零滚动、零窗口激活。选择屏外模型时只调用一次 `ScrollItemPattern.ScrollIntoView` 将该条目滚入可视区；真实 40 秒高频前台/鼠标采样期间前台窗口与光标均未变化，见第 18 项。
 - **右上角新增“豆包任务”同款活动框与原生样式任务列表**：只要当前 DSH 会话有豆包任务在途，Session island 显示豆包气泡图标和文字 `豆包任务`；打开 Session 面板会出现“豆包任务”分区，逐行显示与原生子智能体相同样式的任务主题、运行/完成/失败状态图标、实时/相对时间和悬停详情，并保留已完成历史。运行态结束后右上角徽标消失。见下方“右上角‘豆包任务’活动框”及第 19、20 项。
@@ -19,66 +20,66 @@
 
 ```text
 DeepSeek（DSH 主智能体）
-   │  mcp__doubao__delegate_task(workspace, working_directory, prompt, model, reasoning_effort)
+   │  mcp__doubao__load_tools(["delegate_task"])  ← 按需加载，不必加载其它 4 个工具
+   │  mcp__doubao__delegate_task(workspace?, working_directory?, prompt, model?, reasoning_effort?)
    ▼
 MCP Server（stdio，server/mcp-server.mjs）
    │  1. UIA 创建/打开豆包“项目”（= 工作区），附加本机工作目录、写入项目指令
    │  2. 打开项目内新对话；若调用方指定 model / reasoning_effort，通过豆包模型菜单实际选择并核验选择器文本
    │  3. 通过 Host 的 /prepare 申请本次任务专属回调能力
-   │  4. 在 <工作目录>\.dsh-bridge\<job_id>\ 生成 complete.ps1；把“写 report.txt 并运行脚本”的要求写进提示词并发送
-   │  5. 立即返回 job_id、实际 model/reasoning_effort；后台界面监视只作为兜底与任务状态簿记
+   │  4. 准备 <工作目录>\.dsh-bridge\<job_id>\report.txt 路径；提示词只要求豆包完成后把最终报告写一次
+   │  5. 立即返回精简 job_id/model/reasoning_effort/callback_mode；watcher 检查 report.txt 大小与 mtime 稳定后由 Node fetch POST
    ▼
 豆包桌面 App（Doubao.exe，已登录账号）
    │  读文件 / 写文件 / 执行本地电脑命令，完成实际任务
-   │  把要求的最终输出写入 .dsh-bridge\<job_id>\report.txt
-   │  运行 complete.ps1 → curl.exe POST 到 http://127.0.0.1:<随机端口>/callback/<job能力令牌>
+   │  把最终结果写入 .dsh-bridge\<job_id>\report.txt（一次写入；最终回复只一句确认）
    ▼
 Host 插件（index.js，DSH desktop profile 内，监听 127.0.0.1）
-   │  6. 校验：仅回环、POST、随机路径令牌存在/未过期/未使用
+   │  6. 校验：仅回环、POST、随机路径令牌存在/未过期/未使用；能力 URL 只保存在本机 state，不进入提示词/脚本
    │  7. 令牌绑定 job_id → tools/post-execute 记录的调用 Agent 会话
    │  8. agent.steer：注入的正文就是 report.txt 中豆包按要求写出的最终输出
    └── 9. 来源 kind = doubao-bridge 的持久化消息进入 next-step 收件箱，在当前轮下一模型步骤立即注入；若 DSH 已空闲则自动开启新轮
 ```
 
-提示词同时保留完成标记协议。后台 UI 监视器看到豆包最终回复的完成标记并稳定后，会用 Host 的全局 MCP→Host 令牌调用 `/notify` 作为兜底；如果豆包主动回调已经送达，Host 直接回复 `duplicate: true`，不会再次注入。实际验收中，主动回调先于 UI 监视完成约 30 秒送达；随后监视器只补记任务状态，没有产生第二条注入消息。
+direct 主路径的提示词不再要求豆包执行回调命令，也不再要求在最终回复里复述报告或输出 BEGIN/DONE 标记。**只有退回界面监视兜底的任务**才继续使用完成标记；监视器看到最终回复的完成标记并稳定后，调用 `/notify`。如果桥接自动回传已经送达，Host 返回 `duplicate: true`，不会再次注入。完成后通知内联上限为 `8000` 字符，超出部分会保留在本机报告文件中并在通知头给出绝对路径。
 
 完成通知不是假的“已提交”提示：它包含豆包按要求回传的最终输出；该消息由 DSH 的 Agent 输入队列真正接收。**`agent.steer()` 会进入 `next-step` 而不是 `next-turn`**：即使调用方仍在同一轮内等待其他工具，结果也会在下一个模型步骤被注入并继续处理；若调用方已空闲，`steer()` 会直接唤醒并开启新轮。真实 job `dbj_aa32b05ef8a954c3` 的验收已确认“同一轮内即时注入”，见末尾。
 
 ## MCP 工具
 
-安装后 DSH 中显示为：
+安装后 DSH 中按需暴露 5 个 `mcp__doubao__*` 工具。`toolLoading: on-demand` 时系统提示只列 5 行摘要（每行最多 80 字符）和加载器 `mcp__doubao__load_tools`；模型先用它加载本次需要的工具（通常只需 `delegate_task`）。已加载清单仅对当前 Agent 生效，子智能体、fork 和恢复后的会话不继承，需要重新加载。
 
 | 工具 | 作用 |
 |---|---|
-| `mcp__doubao__list_workspaces` | 只读列出豆包中现有项目（工作区）。**用户未指定工作区时优先调用**，用于判断是复用相关已有工作区，还是自动新建。 |
-| `mcp__doubao__list_models` | 只读打开再关闭豆包模型菜单：返回当前模型/当前思考强度、当前模型实时可用档位，以及已验证的能力目录（各模型支持的思考强度、默认强度、当前账号是否可选）。 |
-| `mcp__doubao__open_workspace` | 仅用于用户要求预先准备工作区、不发送任务的场景：确保工作区存在并打开项目内新对话。不存在时用 `working_directory` 创建本机目录和豆包项目，写入默认/自定义项目指令；已存在时保留其目录、指令和插件不动。正常委派任务不需要先调用它。 |
-| `mcp__doubao__delegate_task` | **核心工具**。给豆包提交任务：用户明确指定工作区则照用；未指定时由模型先 `list_workspaces`，明显相关则复用，否则自行命名并同时传 `working_directory` 自动创建目录、豆包项目与新对话。可用 `model` 与 `reasoning_effort`（或 `thinking_level`）指定本次执行的模型/思考强度，桥接会在发送前实际选择并核验；随后生成任务专属回调脚本并发送 `prompt`。立即返回 `job_id`、实际 `model`/`reasoning_effort`、`callback_mode`、`callback_script`、`active_jobs`、`max_concurrency`，不阻塞等待豆包干完。支持一次并行提交多个任务（默认上限 4）。 |
-| `mcp__doubao__get_task_status` | 按 `job_id` 查询状态、最终报告、通知状态。只读，可作为恢复/复核入口。 |
+| `mcp__doubao__list_workspaces` | 只读列出豆包已有项目/工作区。仅在用户要查看/挑选、或不确定该复用哪个工作区时调用；有明确 `workspace` 或可自动匹配的 `working_directory` 时无需预调用。 |
+| `mcp__doubao__list_models` | 只读返回当前模型/强度、实时可用档位和能力目录。仅当用户询问可用模型/档位或选择失败时调用；指定模型/强度可直接传给 `delegate_task`。返回体已去掉重复的 `advertised_models` 与扫描计数。 |
+| `mcp__doubao__open_workspace` | 仅用于用户要求**预先准备工作区、不发送任务**的场景：确保工作区存在并打开项目内新对话。正常委派不需要先调用它。 |
+| `mcp__doubao__delegate_task` | **核心工具**。立即提交任务并返回 `job_id/status/workspace/working_directory/created_workspace/model/reasoning_effort/callback_mode/active_jobs/max_concurrency/notification`。`workspace` 可省略：`working_directory` 命中已记录工作区时自动复用；新项目仍需 `workspace + working_directory`。`model` 省略时维持原策略 `DeepSeek V4.1 Flash + 高`（无可用 Flash 回退“自动”）；用户显式指定的模型/强度直接使用，无需预查。支持同项目多对话并行，默认上限 4。 |
+| `mcp__doubao__get_task_status` | 按 `job_id` 查询状态、通知状态和报告元数据，只读。已注入的报告默认不再返回正文，只返回 `result_chars`、`result_available`、`report_path`；确需重读时显式传 `include_result: true`。 |
 
-工具输出包含 MCP `structuredContent`，DeepSeek 在普通文本里也能看到同样 JSON。桥接会在给豆包的提示词中附加角色、工作目录和回报协议：
+工具结果同时带 MCP `structuredContent`（供 Host 读取 `job_id` 与状态，不重复进入模型上下文）和文本。桥接只为豆包拼接固定角色、工作目录、执行/回执模板；`prompt` 参数应只写本任务特有的目标、对象与验收条件（建议 1–5 句，已有资料用路径引用，不复述模板或粘贴长文档）：
 
 - 要求豆包实际执行，不只是给计划；
-- **主动回传（主通道）**：知道工作目录时，要求豆包将最终报告以 UTF-8 写入 `.dsh-bridge\<job_id>\report.txt`，并用本地 PowerShell 实际执行 `complete.ps1`。脚本通过 `curl.exe` 把 `report.txt` 原文作为 JSON 的 `output` POST 到一次性回调 URL。Host 收到后立即 `agent.steer` 注入 next-step 收件箱。返回 JSON 的 `callback_mode` 为 `direct`。
-- **完成标记与界面监视（兜底）**：提示词同时要求最终对话回复把报告放在 `[[DSH_RESULT_BEGIN:job_id]]` 与 `[[DSH_TASK_DONE:job_id]]` 之间。监视器确认结束标记来自豆包的新回复（不是提示词原文回显）、界面连续两次稳定且无生成中状态后，调用 `/notify` 回传提取的报告。
-- **并发与去重**：多个任务可各自用主动回调并行完成；Host 按 `job_id` 独立记录是否已投递并分别 `agent.steer`。同一任务的兜底与主动回调先到者注入，后到者得到重复确认。
+- **单次回报（主通道）**：知道工作目录时，提示词只要求豆包把最终报告以 UTF-8 **一次写入** `.dsh-bridge\<job_id>\report.txt`，最终回复一句简短确认即可；不运行回调脚本、不复述报告全文、不输出标记。桥接 watcher 确认文件大小与 mtime 稳定（默认 1.2 秒）后读取并在本机 POST 到任务专属 URL；Host 收到后立即 `agent.steer` 注入 next-step。返回 `callback_mode: "direct"`。每个任务独享路径，不互读报告。
+- **完成标记与界面监视（仅兜底）**：只有工作目录未知、无法准备报告路径时，提示词才要求把报告放在 `[[DSH_RESULT_BEGIN:job_id]]` 与 `[[DSH_TASK_DONE:job_id]]` 之间；监视器确认结束标记不是提示词回显、界面连续稳定后 `/notify`。direct 任务不读取屏幕。
+- **并发与去重**：多个任务各自用独立 `report.txt` 与回调能力并行完成；Host 按 `job_id` 独立记录是否已投递并分别 `agent.steer`。同一任务的兜底与自动回传先到者注入，后到者得到重复确认。
 
 ## 并发执行（同一项目多个会话）
 
 豆包在“工作模式”下允许同一项目的多个对话并行生成。桥接利用这一点，把**界面准备阶段串行化、任务执行阶段并行化**：
 
 1. `delegate_task` 进入后先占用一个并发槽（`activeJobIds`），默认容量 4。超过上限直接返回明确的“已达上限”错误并列出在途 job_id，不会排队，也不会动界面。
-2. 每个任务在 UI 互斥锁 `withUiLock` 中依次执行：打开该项目的新对话 → 选择模型/强度 → 生成独立的 `.dsh-bridge/<job_id>/complete.ps1` → 后台粘贴提示词并点击发送。因此即使 DSH 在同一模型步骤里并行发出 4 个 MCP 调用，也不会互相点错菜单或把提示词贴到同一对话。实测四路同时提交时发送时间依次为 `14:00:25`、`14:00:40`、`14:00:55`、`14:01:11`（Z），每路设置了独立的 `豆包 2.2 Turbo / 高`。
+2. 每个任务在 UI 互斥锁 `withUiLock` 中依次执行：打开该项目的新对话 → 选择模型/强度 → 准备独立的 `.dsh-bridge/<job_id>/report.txt` 路径 → 后台粘贴提示词并点击发送。因此即使 DSH 在同一模型步骤里并行发出 4 个 MCP 调用，也不会互相点错菜单或把提示词贴到同一对话。实测四路同时提交时发送时间依次为 `14:00:25`、`14:00:40`、`14:00:55`、`14:01:11`（Z），每路设置了独立的 `豆包 2.2 Turbo / 高`。
 3. 发送成功并拿到 job_id 后立刻释放 UI 锁。豆包的四个对话在后台各自运行；第四个任务发送成功时，前三个都仍在 `running`，状态记录同时显示 `running=4`。
-4. 并发任务**必须走 direct 回调**：每个任务有独立随机能力 URL、独立 `report.txt` 和独立回调脚本。Host 收到某一路回调后把 `result`、`message_id`、`deliveredAt` 等写入 `host-delivered.json` 的 `job_id` 条目，并 `agent.steer` 注入下一步。MCP 的 direct watcher 只轮询这份按 job_id 索引的回执，**完全不读取当前屏幕、不滚底、不抓当前对话**，因此不会把 A 对话的回复认成 B 的，也不会因后台任务切换而串话。
+4. 并发任务**必须走 direct 自动回写**：每个任务有独立随机能力 URL 和独立 `report.txt`。MCP watcher 只读取自己 job 的 `report.txt`，文件稳定后 POST 给 Host；Host 把 `result`、`message_id`、`deliveredAt` 等写入 `host-delivered.json` 的 `job_id` 条目，并 `agent.steer` 注入下一步。watcher 只轮询自己的文件和这份按 `job_id` 索引的回执，**完全不读取当前屏幕、不滚底、不抓当前对话**，因此不会把 A 对话的回复认成 B 的，也不会因后台任务切换而串话。
 5. 多个完成通知可以连续在同一轮内到达（每条都是独立 `next-step` 消息）。本验收中四条 LONG 通知在等待工具返回后同批出现，各自包含正确 job_id 和对应报告。
 6. `get_task_status` 可对任意在途/历史任务独立查询；对 direct 任务会优先核对 Host 投递回执并立即收敛为 `completed`。如果 MCP 进程中途重启，`ensureResumed()` 会恢复**所有**未完成的 direct 任务，而不是只恢复一个槽位。
 
 **适用条件与边界：**
 
-- 只有准备了 direct 回调脚本（项目工作目录已知且可写）的任务才能并行。若某任务只能退回旧界面监视，则它独占界面：在其运行期间提交第二个任务或切换当前工作区会被拒绝，避免监视器读到别的对话。
+- 只有准备好了 direct 自动回写（项目工作目录已知且可写）的任务才能并行。若某任务只能退回旧界面监视，则它独占界面：在其运行期间提交第二个任务或切换当前工作区会被拒绝，避免监视器读到别的对话。
 - 默认并发上限 `4`，可用 `DOUBAO_BRIDGE_MAX_CONCURRENCY` 调整为 1–32。账号实际可承受的并发由豆包决定；超过上限桥接会提前拒绝。
-- 槽位在 Host 回执到达并被 watcher 确认后释放。并行任务若未收到自己的回调，不能靠共享屏幕安全兜底，会按超时发出异常通知；因此要保留豆包本地终端/PowerShell 技能权限和正确的工作目录。
+- 槽位在 Host 回执到达并被 watcher 确认后释放。并行任务若未写出自己的 `report.txt` 或未收到 Host 回执，不能靠共享屏幕安全兜底，会按超时发出异常通知；因此要保留豆包本地文件写入能力并给出正确的工作目录。
 - 锁是**单个 MCP 进程内**的内存锁（async mutex），不是跨进程或跨账号锁。不要让多个 DSH 进程/多个 MCP server 同时驱动同一个豆包窗口。
 
 ## 右上角“豆包任务”活动框
@@ -104,7 +105,7 @@ Host 插件（index.js，DSH desktop profile 内，监听 127.0.0.1）
 
 > 换 **DeepSeek V4.1 Flash**，把它的推理强度开到 **最高**，再让豆包做这个任务。
 
-DeepSeek 会先调用 `mcp__doubao__list_models`，再调用：
+DeepSeek 直接把模型与强度传给 `mcp__doubao__delegate_task`（不必先调用 `list_models`；只有用户询问可用模型/档位或选择失败时才需要查）：
 
 ```json
 {
@@ -125,7 +126,7 @@ DeepSeek 会先调用 `mcp__doubao__list_models`，再调用：
 2. **没有可用 DeepSeek Flash 则回退 `自动`**：实际选择前在豆包菜单中查找 DeepSeek Flash；若当前账号/菜单不提供（或豆包更新了模型），自动回退到模型 `自动`。回退时**不传也不尝试设置思考等级**，只保留豆包的“自动”选择器，不再坚持 `高`。如果用户同时硬性指定了强度但模型回退到自动，会明确报错说明自动模式没有可单独指定的思考等级。
 3. 用户**明确指定**的 `model` / `reasoning_effort` 始终优先：只指定模型则采用该模型默认/当前强度；模型和强度都指定则精确使用并核验。`自动` 不能与思考强度同时指定。
 
-`list_models` 返回的 `default_policy` 会实时给出当前菜单下的 `current_default_model`、`current_default_reasoning_effort` 和 `fallback_active`，便于调用前确认；`delegate_task` 的返回与 `get_task_status` 记录的始终是实际生效值。这里替代了早先“未指定就沿用豆包当前 UI 选择”的行为。
+`list_models` 返回的 `default_policy` 可实时给出当前菜单下的 `current_default_model`、`current_default_reasoning_effort` 和 `fallback_active`，用于查询或排查；`delegate_task` 的返回与 `get_task_status` 记录的始终是实际生效值。普通委派不必预先调用它。这里替代了早先“未指定就沿用豆包当前 UI 选择”的行为。
 
 桥接的实际操作与核验流程：
 
@@ -144,6 +145,7 @@ DeepSeek 会先调用 `mcp__doubao__list_models`，再调用：
 | DeepSeek V4.1 Flash | 高 | 低、中、高、极高、最高 |
 | Kimi K3.1 Pro 高速 | 高 | 低、中、高、极高、最高 |
 | Kimi K3.1 Pro | 高 | 低、中、高、极高、最高 |
+| Kimi K3.2 Flash（2026-12-23 新增实测） | 高 | 低、高、最高 |
 | Qwen 4 Max | 高 | 低、高、极高 |
 | GLM 5.4 | 高 | 低、高、最高 |
 | DeepSeek V4 Pro | 高 | 低、中、高、极高、最高 |
@@ -159,7 +161,7 @@ DeepSeek 会先调用 `mcp__doubao__list_models`，再调用：
 | Step 5 | 高 | 低、中、高、极高、最高 |
 | 自动（豆包自动选模型，别名 `auto`） | 自动 | 自动、低、中、高 |
 
-共实测 **20 个已验证菜单模型，其中 19 个当前账号可选**。首屏只显示约 12 个；`list_models` 现在用**一次 RawView 快照**读取完整虚拟列表（含屏外项，`menu_scroll_pages_scanned: 0`、`menu_items_scanned` 为条数），因此不滚动也能发现第二页之后的 MiniMax、MiMo、Qwen 3.8、GLM 5.3 Flash、Step 5 等，并且不会造成豆包窗口闪前台。实际选择这些屏外模型时也只针对目标项做一次 `ScrollIntoView`，再后台点击。`Minimax M4`、`minimax-m4`、`minimaxm4fast` 等大小写、空格、连字符写法均会归一化到正确模型；`MiniMax M4 高速` 是独立模型，不会与 `MiniMax M4` 混淆。
+共实测 **21 个已验证菜单模型，其中 20 个当前账号可选**（2026-12-23 补入当前界面出现的 `Kimi K3.2 Flash`，档位由实时悬停读得 低/高/最高）。首屏只显示约 12 个；`list_models` 用**一次 RawView 快照**读取完整虚拟列表（含屏外项），因此不滚动也能发现第二页之后的 MiniMax、MiMo、Qwen 3.8、GLM 5.3 Flash、Step 5 等，并且不会造成豆包窗口闪前台。返回的每个 `models` 条目带 `listed_in_menu`；重复的 `advertised_models` 与扫描计数已移除。实际选择这些屏外模型时也只针对目标项做一次 `ScrollIntoView`，再后台点击。`Minimax M4`、`minimax-m4`、`minimaxm4fast` 等大小写、空格、连字符写法均会归一化到正确模型；`MiniMax M4 高速` 是独立模型，不会与 `MiniMax M4` 混淆。
 
 `豆包 2.1 Pro` 会出现在豆包菜单里，但当前免费体验账号点击它实际打开的是“豆包订阅”付费页面，并未切换成功，因此 `list_models` 把它标为 `selectable_in_current_account: false`，`delegate_task` 传它会在发送前明确报错，不会误当成已选择。不同账号/套餐或豆包更新可能改变菜单与档位，需刷新 `MODEL_CAPABILITIES` 并重新实测。
 
@@ -167,24 +169,25 @@ DeepSeek 会先调用 `mcp__doubao__list_models`，再调用：
 
 ### 未指定工作区：由模型自动判断复用还是新建
 
-MCP 初始化说明、工具描述和参数说明中已写明自动路由规则：用户没有主动提及工作区时，模型不需要追问“用哪个工作区/要不要新建”，而是：
+MCP 初始化说明、工具描述和参数说明中已写明自动路由规则：用户没有主动提及工作区时，模型不需要追问“用哪个工作区/要不要新建”，也不必强制先调用 `list_workspaces`，而是：
 
-1. 先调用 `list_workspaces` 查看已有豆包项目。
-2. **选择已有**：若某个项目名称/主题与任务明显相关（同一项目/代码库、同一资料集、续作或同一目标），直接把原名传给 `delegate_task` 复用；多个候选时选最具体的一个。不会仅因为某个项目存在就把无关任务硬塞进去。
-3. **自动新建**：若没有明显匹配，或这是全新独立主题、复用会污染无关项目、或用户要求新建，模型自行起简洁明确的名称（<=80 字符），在同一次 `delegate_task` 中同时传 `workspace` 与安全的绝对路径 `working_directory`；桥接自动创建目录、豆包项目、附加目录、默认项目指令并打开新对话。优先用户提供的路径；未提供时由模型根据当前项目/任务上下文选独立持久目录，不用磁盘根目录或无关项目根目录，不覆盖已有无关目录；只有确实无法确定安全路径时才向用户简短确认。
-4. **用户明确指定**的工作区名或路径是硬约束，模型必须照用。生成型请求直接 `delegate_task`，不需要先调用 `open_workspace`；多个同目标子任务优先共享同一个合适工作区并各自新开会话并发。
+1. **用户明确指定**的 `workspace` 或 `working_directory` 是硬约束，直接照用。
+2. **目录已记录**：只传 `working_directory`（可省略 `workspace`）即可；`rememberedWorkspaceFor()` 按规范化后的绝对路径（Windows 不区分大小写）匹配 `state/workspaces.json` 与历史任务，自动复用对应工作区，省掉一次整轮模型预查与推理。
+3. **需要挑选/不确定时**：只有用户要查看/选择已有项目，或多个候选难以判断时，才调用 `list_workspaces`；明显相关则复用，不把无关任务塞进已有项目。
+4. **自动新建**：若没有明显匹配，或这是全新独立主题、复用会污染无关项目、或用户要求新建，模型自行起简洁明确的名称（≤80 字符），在同一次 `delegate_task` 中同时传 `workspace` 与安全绝对路径 `working_directory`；桥接自动创建目录、豆包项目、附加目录、默认项目指令并打开新对话。优先用户提供的路径；未提供时由模型根据当前项目/任务上下文选独立持久目录，不用磁盘根目录或无关项目根目录，不覆盖已有无关目录；只有确实无法确定安全路径时才向用户简短确认。
+5. **直接委派**：普通生成/执行请求直接 `delegate_task`，不先调用 `open_workspace`；多个同目标子任务优先共享同一个合适工作区并各自新开会话并发。
 
 直接在 DSH 对话里自然语言委派，例如：
 
 > 让豆包在「DSH 桥接联调」工作区里干活：读取工作目录的 README.md，然后创建 `bridge-e2e.txt`，最后把结果和回读内容告诉我。
 
-如果工作区还不存在，要给出本机绝对路径。已有项目若想把主动回调 outbox 放在正确目录，也建议继续传入该路径；桥接创建过的项目会记住路径，可省略：
+如果工作区还不存在，要给出简洁的 `workspace` 名称与本机绝对路径。已有项目若已记录路径，可以只传 `working_directory` 自动复用；也可同时传两个字段：
 
 > 把任务委派给豆包，新建工作区「周报整理」，工作目录 `D:\Reports\Weekly`，让它读取里面的数据并生成摘要。
 
-DeepSeek 会调用 `mcp__doubao__delegate_task`。在返回的 `callback_mode: "direct"` 情况下，豆包完成后自己运行回调脚本；DSH 随即收到一条 `[豆包子智能体任务完成通知]`，其中“豆包最终报告”部分就是脚本从 `report.txt` POST 回来的输出。工具返回 `job_id` 后，本轮可以先结束等待唤醒；若智能体在同一轮内继续做别的事或等待，通知会经 `agent.steer` 进入下一步立即送达，不必等整轮结束。DeepSeek 随后核验文件并向你汇报。
+DeepSeek 会调用 `mcp__doubao__delegate_task`。在返回的 `callback_mode: "direct"` 情况下，豆包完成后只写 `report.txt`；桥接 watcher 检测到文件稳定后以本机 Node fetch 回传给 Host，DSH 随即收到一条 `[豆包子智能体任务完成通知]`，其中“豆包最终报告”就是该文件内容，“报告文件”行给出完整路径。工具返回 `job_id` 后，本轮可以先结束等待唤醒；若智能体在同一轮内继续做别的事或等待，通知会经 `agent.steer` 进入下一步立即送达，不必等整轮结束。DeepSeek 随后核验文件并向你汇报。
 
-也可以直接对 MCP 工具说话；用户只要求“先建好工作区，不要发任务”时才用 `open_workspace`。普通委派由模型自行 `list_workspaces` 判断并直接 `delegate_task`。
+也可以直接对 MCP 工具说话；用户只要求“先建好工作区，不要发任务”时才用 `open_workspace`。普通委派由模型直接 `delegate_task`；需要时再查 `list_workspaces`。
 
 ## 安装位置与文件
 
@@ -194,17 +197,37 @@ DeepSeek 会调用 `mcp__doubao__delegate_task`。在返回的 `callback_mode: "
 
 | 路径 | 说明 |
 |---|---|
-| `cordis.patch.yml` | 注册 Host 通知插件和 `@deepseek-ai/dsh-mcp-client` 的 `doubao` stdio MCP server。路径针对本机/本目录。 |
-| `index.js` | DSH Host 半部：监听 `127.0.0.1` 随机端口的本机 HTTP 服务。`/prepare` 用全局桥令牌签发任务专属回调能力；`/callback/<job令牌>` 接收豆包的主动回传；`/notify` 接收界面监视兜底。`tools/post-execute` 把 `job_id → 调用 Agent` 绑定，`agent.steer` 注入 next-step 并去重。另在 DSH `webServer` 注册同源只读 `/__dsh_doubao_bridge/activity`，供右上角会话活动岛读取在途任务。 |
+| `cordis.patch.yml` | 注册 Host 通知插件和 `@deepseek-ai/dsh-mcp-client` 的 `doubao` stdio MCP server。路径不写死：用 `!!js` 从 `baseUrl` 解析已安装的 `@local/dsh-doubao-bridge/package.json`，再取其 `server/mcp-server.mjs`、`cwd` 与 `state/`；本机链接安装解析回 `D:\B1_Projects\dsh-ds2doubao`。 |
+| `index.js` | DSH Host 半部：监听 `127.0.0.1` 随机端口的本机 HTTP 服务。`/prepare` 用全局桥令牌签发任务专属回调能力；`/callback/<job令牌>` 接收桥接自动回传（含 `report_path`）；`/notify` 接收界面监视兜底。`tools/post-execute` 把 `job_id → 调用 Agent` 绑定，`agent.steer` 注入 next-step 并去重；通知内联报告默认上限 8000 字符。另在 DSH `webServer` 注册同源只读 `/__dsh_doubao_bridge/activity`，供右上角会话活动岛读取在途任务。 |
 | `client.js` | DSH Web Client 半部：注册官方 `sessionPanelActivities` 活动源 `doubao-tasks`（标题“豆包任务”）及 `conversation.session.panel.activity.icon` 气泡图标；在订阅期间轮询 Host 活动路由，失败时清空，不使用其它插件 DOM。 |
-| `server/mcp-server.mjs` | MCP stdio server，注册 5 个工具、提供使用说明（含自动工作区路由与并发约定）。 |
-| `server/doubao.mjs` | 领域逻辑：创建/打开豆包项目、项目指令、新对话、申请回调能力、生成 `.dsh-bridge/<job>/complete.ps1`、提示词包装、发送、后台 UI 兜底监视、结果提取、任务状态持久化。 |
+| `server/mcp-server.mjs` | MCP stdio server，按需暴露 5 个工具；提供精简后的使用说明、工具描述和参数说明（含自动工作区路由、默认模型策略与免预查规则）。 |
+| `server/doubao.mjs` | 领域逻辑：创建/打开豆包项目、项目指令、新对话、申请回调能力、监听并上传 `.dsh-bridge/<job>/report.txt`、精简提示词包装、发送、后台 UI 兜底监视、结果提取、任务状态持久化。 |
 | `server/uia.mjs` | Windows UI Automation 原生助手的持久化 JSON-lines 客户端。 |
 | `native/DoubaoUi.cs` → `bin/DoubaoUi.exe` | .NET Framework 4.8 + UIAutomation 原生助手。可执行快照豆包窗口控件树、Invoke/Expand/SetValue、剪贴板粘贴、激活窗口。 |
 | `scripts/build-native.ps1` | 用系统自带 `csc.exe` 重新编译原生助手，无额外二进制依赖。 |
 | `state/` | 运行时状态：任务记录、工作区→目录记忆、桥接 token/端口、任务专属回调能力、归属/已投递/待投递映射、通知审计。属于本机运行数据，已在 `.gitignore` 中忽略。 |
 | `examples/demo-workspace/`、`examples/acceptance-workspace/` | 真实联调用的示例本机工作区；后者包含 `result.txt`、`callback-proof.txt` 和 `.dsh-bridge/` 主动回调产物。 |
 | `locale/en.json`、`locale/zh.json`、`icon.svg` | DSH 插件管理器显示的元数据和图标。 |
+| `scripts/ui-probe.mjs` | 调试用 UI 探针脚本。 |
+
+## 发布包与安装（DSH 0.3.0-rc.4 官方 bundle 格式）
+
+`package.json` 已按 DSH `0.3.0-rc.4` 的 `DshPackageManifest` / `DshManifest` 补齐：
+
+- `dsh.manifestVersion: 1`；
+- `dsh.bundle.patch: "./cordis.patch.yml"` 与 `dsh.bundle.platforms: ["win32"]`（仅 Windows）；
+- `engines.dsh: "^0.3.0-rc.4"`（含预发布下界，覆盖 0.3.x）、`engines.node: ">=22.0.0"`；
+- `repository` 指向 `git+https://github.com/GaryBeijing/dsh-ds2doubao.git`，顶层 `icon: "./icon.svg"`；
+- `exports` 含 `.`、`./client`、`./locale/*.json`、`./icon`、`./package.json`、`./cordis.patch.yml`；`files` 含 `index.js`、`client.js`、`cordis.patch.yml`、`server`、`native`、`bin/DoubaoUi.exe`、`scripts`、`locale/*.json`、`icon.svg`、`README.md`，去掉了不存在的 `docs`；
+- 运行所需的 `bin/DoubaoUi.exe` 已由 `.gitignore` 的 `bin/*` + `!bin/DoubaoUi.exe` 例外纳入 Git；`obj/`、`*.pdb` 等其它构建输出、`node_modules/`、`state/`、`.dsh-bridge/`、`release/`、`*.tgz`、`*.zip` 仍被忽略。
+
+### 三种安装方式
+
+1. **Git URL（推荐，自包含）**：在 **Plugins → Add plugin** 填入 `https://github.com/GaryBeijing/dsh-ds2doubao`（或 `github:GaryBeijing/dsh-ds2doubao`，固定版本可在末尾加 `#<完整 40 位提交>`）。仓库直接包含全部运行文件、原生 helper `bin/DoubaoUi.exe`、`native/DoubaoUi.cs` 及构建脚本，没有 `prepare`/编译步骤；pnpm 安装时会按 `package.json` 自动装上唯一的生产依赖 `@modelcontextprotocol/sdk@1.32.3`。`cordis.patch.yml` 在加载时相对已安装包解析路径，不依赖本机绝对路径。
+2. **npm tarball（推荐用于离线/直接安装）**：在 **Plugins → Add plugin** 选择或填入 `release/dsh-doubao-bridge-0.1.0.tgz` 的绝对路径（等价于 `dsh plugin --profile <name> add <绝对路径>.tgz`）。这是 `npm pack` 生成的标准 npm 包结构（包内为 `package/…`），包内 `files` 清单包含全部运行文件；pnpm 会同时安装 `@modelcontextprotocol/sdk`。
+3. **ZIP（本地目录）**：把 `release/dsh-doubao-bridge-0.1.0.zip` 解压到任意目录，顶层得到 `dsh-doubao-bridge-0.1.0/` 这个 bundle 根目录；在 **Plugins → Add plugin** 选择该目录（本地目录在 profile 中以 `link:` 引用，不复制文件）。由于本地链接不会替它安装依赖、ZIP 也不携带 `node_modules`，首次使用前请在该目录执行一次 `npm ci --omit=dev`（或 `npm install --omit=dev`）以安装 `@modelcontextprotocol/sdk`。DSH `0.3.0-rc.4` 的 Add plugin **不直接接受 `.zip`**，必须先解压。
+
+> 说明：`release/` 下的两个包是本地构建产物，不提交进 Git。Git URL 安装与 tgz 安装都会由 pnpm 安装 `dependencies`；ZIP 本地目录方式需要用户自行执行上面的 `npm ci --omit=dev`。插件仍需本机已安装 Node.js（默认使用 `C:\Program Files\nodejs\node.exe`，可用环境变量 `DOUBAO_BRIDGE_NODE` 覆盖）以及已登录并开启工作模式的 Windows 豆包桌面 App。
 
 ## 配置
 
@@ -214,14 +237,52 @@ DeepSeek 会调用 `mcp__doubao__delegate_task`。在返回的 `callback_mode: "
 |---|---|---|
 | `toolCallTimeoutMs` | `240000` | 单次 MCP 工具调用上限；首次创建工作区要操作多个界面，留足时间。 |
 | `startupTimeoutMs` | `30000` | 初始连接/工具发现预算。 |
-| `toolLoading` | `eager` | 工具直接出现在模型工具表。 |
+| `toolLoading` | `on-demand` | 未使用时只下发加载器与 5 行目录摘要；用 `mcp__doubao__load_tools` 按 Agent 加载。 |
+| `catalogDescriptionMaxLength` | `80` | 按需目录每行最多 80 字符，只取工具描述首行。 |
+| Host `maxResultChars` | `8000` | 单条完成通知内联报告的最大字符数；超出会截断，但通知保留 `report.txt` 绝对路径供按需读取。 |
 | `reconnect` | 500ms 起、最多 10000ms、10 次 | MCP stdio 子进程退出后的重连。 |
-| `env.DOUBAO_BRIDGE_STATE_DIR` | `D:\B1_Projects\dsh-ds2doubao\state` | MCP 和 Host 共享的本机状态目录。 |
-| `env.DOUBAO_BRIDGE_POLL_MS` | `1500` | 后台轮询间隔，实际一次约 3–5 秒（含 UIA 快照耗时）。 |
+| `env.DOUBAO_BRIDGE_STATE_DIR` | `<bundle 根>/state`（本机链接安装为 `D:\B1_Projects\dsh-ds2doubao\state`） | MCP 和 Host 共享的本机状态目录；与 Host `stateDir` 由同一表达式计算。 |
+| `env.DOUBAO_BRIDGE_POLL_MS` | `1500` | 轮询间隔。direct watcher 取 `min(500ms, pollMs)` 检查回执/`report.txt`；UI 兜底每 `pollMs` 抓一次界面（实际约 3–5 秒含快照耗时）。 |
+| `env.DOUBAO_BRIDGE_REPORT_STABLE_MS` | `1200` | `report.txt` 大小和 mtime 需保持不变多久才视为写完并上传；防止读到半截文件。 |
 | `env.DOUBAO_BRIDGE_TASK_TIMEOUT_MS` | `1800000` | UI 兜底等待豆包完成的超时（30 分钟）；超时会发异常通知。主动回调能力有效期比它多 5 分钟。 |
 | `env.DOUBAO_BRIDGE_MAX_CONCURRENCY` | `4` | 同一桥接进程允许在途的豆包子任务数（1–32）；只对 direct 回调任务开放并行，达到上限的新提交会明确报错。 |
 
-Host 行的 `stateDir` 必须和 MCP 的 `DOUBAO_BRIDGE_STATE_DIR` 指向同一目录。Host 插件每次加载生成新的全局随机桥 token，写到仅本机可读的 `state/bridge.json`（127.0.0.1 随机端口）；旧 token 自动失效。这个全局 token 只在 MCP→Host 的 `/prepare`、`/notify` 请求里使用，**不会写进给豆包的提示词**。给豆包的是 `/prepare` 另签发的单任务随机能力 URL，记录在 `state/host-callbacks.json` 和该任务 outbox 的 `complete.ps1` 中；审计日志只记录任务 id，不记录能力令牌。若移动目录，请更新 `cordis.patch.yml` 中的绝对路径并重新安装/重新加载 bundle。
+Host 行的 `stateDir` 必须和 MCP 的 `DOUBAO_BRIDGE_STATE_DIR` 指向同一目录。Host 插件每次加载生成新的全局随机桥 token，写到仅本机可读的 `state/bridge.json`（127.0.0.1 随机端口）；旧 token 自动失效。这个全局 token 只在 MCP→Host 的 `/prepare`、`/notify` 请求里使用，**不会写进给豆包的提示词**。`/prepare` 另签发的单任务随机能力 URL 记录在 `state/host-callbacks.json` 与该任务 `state/jobs.json` 的 `callback` 字段中，由 MCP watcher 在本机 POST 使用；它不再出现在提示词或项目目录里。审计日志只记录任务 id，不记录能力令牌。`cordis.patch.yml` 中的 `stateDir`、MCP server 脚本路径、`cwd` 与 `DOUBAO_BRIDGE_STATE_DIR` 都通过 `baseUrl` 动态解析到「当前安装的该 bundle 包根」，因此链接本地目录、Git URL 安装、tgz 安装或解压 ZIP 后的本地目录都可直接使用，移动目录后不再需要手改绝对路径；状态目录随包根位置而定，重装/升级前如需保留历史可备份 `state/`（或自行在 `cordis.patch.yml` 中改为固定路径）。
+
+## Token 用量优化（2026-12-23）
+
+**原则：只做高确定、可验证的节省；不修改用户指定的默认模型策略。** 省略模型/强度时仍是 `DeepSeek V4.1 Flash + 高`，无可用 Flash 回退 `自动`。以下为字符数实测（字符数不等同于各模型分词后的 token 数，但可直接比较固定前缀的压缩幅度）。
+
+本机 37 个历史会话日志显示：已发生的 37 次 `delegate_task` 的 `prompt` 中位数为 **219 字符**、平均 232 字符；同期 `list_models` 被调用 10 次、`list_workspaces` 6 次、`get_task_status` 5 次。固定包装本来已由程序拼接（DeepSeek 并未生成），所以本轮重点不是让模型把 200 字再压缩，而是减少整轮预调用、重复报告与常驻前缀。
+
+### 1. DeepSeek 端
+
+| 指标（同一安装、同一测量口径） | 优化前 | 优化后 |
+|---|---:|---:|
+| MCP `instructions`（提交给服务器的原文） | 2,176 字符 / 5,166 B | **955 字符 / 2,085 B**（-56.1%） |
+| 五个工具定义合计（`tools/list` JSON） | 4,175 字符 | **3,166 字符**（-24.2%） |
+| 会话中实际系统说明（含 `### MCP server: doubao` 标题） | 2,200 字符 | **979 字符** |
+| 未使用豆包的会话实际携带的豆包前缀（按需加载） | 2,200 + 4,235 = **6,435 字符** | 979 说明 + 356 目录 + 359 加载器 = **1,694 字符**（**-73.7%**） |
+| 加载 `delegate_task` 一个工具后 | — | 359 + 1,646 + 979 + 356 = **3,340 字符**（比旧的常驻全部工具再低 **48.1%**） |
+| 加载 `delegate_task` + `get_task_status` 后（本验收会话实测） | — | 2,498 + 979 + 356 = **3,833 字符**（仍低 **40.4%**） |
+
+- `cordis.patch.yml` 改用 DSH 官方 `toolLoading: on-demand`、`catalogDescriptionMaxLength: 80`。没有调用豆包的会话只承担加载器、短目录摘要和精简说明；调用方先用 `mcp__doubao__load_tools` 加载实际需要的工具（通常只需 `delegate_task`）。实测 DSH `0.3.0-rc.4` 上加载成功，并只在当前 Agent 生效。
+- 删除强制 `list_models` / `list_workspaces` 预调用：用户显式指定的模型/强度直接传给 `delegate_task`；`working_directory` 命中 `state/workspaces.json` 或历史任务时自动复用工作区（`workspace` 可省略）。`list_workspaces` 只在用户要查看/挑选或不确定时调用，`list_models` 只在询问档位或选择失败时调用。`list_models` 返回去掉了重复的 `advertised_models` 与扫描计数。
+- `delegate_task` 返回精简为必要字段（去掉 `sent_at`、`callback_script`、`completion_marker` 和长篇引导），通知文案明确“无需轮询或重复提交”。`get_task_status` 对已注入的任务默认只给 `result_chars` / `result_available` / `report_path`，只有 `include_result: true` 才再次返回正文。
+- 完成通知去掉“来源/回传方式/再查状态”的固定壳，保留任务 ID、状态、工作区、工作目录、报告文件绝对路径和报告正文。Host `maxResultChars` 默认值 `24000` → **`8000`**；典型短报告不受影响，超长报告仍可在通知头查到落盘路径并按需读取，最坏情况下每条通知的持久正文减少约三分之二。
+
+### 2. 豆包端
+
+- **单次回报**：direct 任务的提示词不再要求豆包运行 PowerShell/`complete.ps1`，也不要求在最终回复里复述报告正文或输出 BEGIN/DONE 标记；只要求“全部完成后把最终报告一次写入 `report.txt`，最终回复一句确认”。MCP watcher 直接监听该任务自己的 `report.txt`（大小与 mtime 稳定窗口 1.2 秒），由桥接端 Node `fetch` POST 给 Host。少了 1 个工具回合（运行脚本）与整份报告的第二次生成；回调 URL 也不再进入提示词或项目脚本。
+- **包装瘦身**：对同一个 108 字符的验收任务，旧 direct 提示词 1,050 字符（其中固定包装 942），新 direct 提示词 **562 字符（固定包装 454，-51.8%；整条 -46.5%）**，且任务正文原样不改。UI 兜底路径的包装从 479 降到 436 字符。
+- **实测提醒**：旧提示词曾因 Markdown 把 `\.dsh-bridge` 中的反斜杠当作转义，导致一次验收写到错误兄弟目录；新提示词把报告路径放在行内代码中，并要求路径原样使用。随后真实验收 job `dbj_cc7e058c4b6ae747` 写到了正确的 `.dsh-bridge\<job_id>\report.txt`，由 watcher 上传（148 B 文件、132 字符，与 Host 审计一致）。因此**不要**把报告路径改成普通 Markdown 文本。
+- 另外修复了真实验收暴露的兼容问题：豆包当前界面已出现静态目录之外的 `Kimi K3.2 Flash`，旧代码因只识别已知目录中的模型而在“新对话编辑框出现”处超时。现在模型选择器按钮按通用规则识别（不再依赖静态目录），并把 `Kimi K3.2 Flash`（低/高/最高，默认高）补入能力目录；默认路由行为不变。
+
+### 3. 本轮没有做的取舍
+
+- **不改默认思考强度**：按用户要求保留 `DeepSeek V4.1 Flash + 高`，没有新增默认强度分档。
+- **不新增 `delegate_batch` / `task_mode` 等大改**：实测 `prompt` 中位数只有 219 字符，固定约束已由程序拼接；为少量枚举再扩一套并发批处理 API，收益/风险不划算。已在参数说明中引导“只写任务特有目标与验收，不复述模板，长资料用路径引用”。
+- **不合并完成通知、不新增 follow-up 会话**：两者牵涉队列持久化/会话定位，改动大且当前需求不明确；先用实测确认了单次回报和前缀压缩的确定性收益。
 
 重新构建原生助手：
 
@@ -229,7 +290,7 @@ Host 行的 `stateDir` 必须和 MCP 的 `DOUBAO_BRIDGE_STATE_DIR` 指向同一�
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-native.ps1
 ```
 
-测试（24 个纯逻辑/驱动单元测试 + 2 个真实回环 HTTP→`agent.steer` 注入集成测试，不驱动真实豆包 UI；其中验证默认模型策略与自动回退、模型列表单快照零滚动读取、四路并发回调互不串话、并发槽位、UI 设置串行锁、direct 回执收敛、重启恢复）：
+测试（38 项：回归覆盖默认模型策略与自动回退、模型列表单快照零滚动读取、未知新模型的选择器识别、工作区路径自动复用、direct 提示词不含脚本/重复报告、`report.txt` 稳定窗口检测、watcher 自动上传一次并收敛、`get_task_status` 默认不重复正文、长报告截断与路径保留、右键粘贴菜单被关闭后自动重试/耗尽报错/查找后关闭重试、四路并发互不串话、并发槽位、UI 设置串行锁、重启恢复；不驱动真实豆包 UI）：
 
 ```powershell
 npm test
@@ -242,7 +303,7 @@ npm test
 早期版本为了保证 Chromium 正确收到输入，会在 `Paste` 中调用 `SendKeys`、在推理强度子菜单前用 `SetCursorPos` 移动真实鼠标，并显式 `SetForegroundWindow`。这会导致豆包被顶到前台、抢占用户鼠标。现在 MCP 正常路径已改为后台交互：
 
 - **模型/思考强度菜单**：不激活窗口、不移动真实指针；用投递到 Chromium 的 `WM_MOUSEMOVE`、`WM_LBUTTONDOWN/UP` 打开模型菜单、悬停出“推理强度”子菜单、点选选项，再用顶部标题的投递点击关闭弹出菜单。实测 `bgClick`/`bgHover` 后前台窗口保持不变。
-- **输入提示词**：先把 Unicode 文本放入剪贴板，再向输入框投递右键消息打开 Chromium 的“粘贴”菜单；用 UIA `InvokePattern` 执行原生的“粘贴”命令（实测该命令不抢前台，且 Unicode 中文完整）。不再用 `SendKeys`/回车模拟。发送改为后台点击输入框旁的“发送”按钮。
+- **输入提示词**：先把 Unicode 文本放入剪贴板，再向输入框投递右键消息打开 Chromium 的“粘贴”菜单；用 UIA `InvokePattern` 执行原生的“粘贴”命令（实测该命令不抢前台，且 Unicode 中文完整）。不再用 `SendKeys`/回车模拟。发送改为后台点击输入框旁的“发送”按钮。**该右键菜单仍是真实的屏幕弹窗**：如果用户在菜单出现期间点击别处导致菜单消失，`pasteViaContextMenu` 会重新写剪贴板、再次右键并重试（默认最多 4 次）；只有连续干扰耗尽重试才失败，且不会把半截提示词发出去。
 - **发送任务后 / 监视期间**：模型选择、输入、发送、主动回调全部不需要豆包在顶层。真实 job `dbj_45541e87d4c117e4` 在后台路径下成功选择 `豆包 2.2 Turbo / 中`、写入 `quiet-proof.txt` 并回传完成。**反复闪烁的根因已修复**：(1) 豆包的 `to-bottom-button` 即使已经在底部也一直存在且 enabled，旧监视器每轮都用前台 UIA Invoke 点它；现在改为 `bgClick` 投递后台点击。(2) `list_models` 旧实现为了读取屏外模型，每翻一页调用一次 `ScrollPattern.SetScrollPercent`，每次都要归还前台，因此读一次模型列表会闪多次；现在改用一次 RawView 快照直接读出全部项，**完全不滚动**。选择屏外模型时单次 `ScrollItemPattern.ScrollIntoView` 实测不改前台。
 - **少数 Chromium 控件的限制**：如侧栏的“新对话”、创建项目对话框、原生文件选择器等无法可靠通过投递消息触发，仍需 UIA `InvokePattern/ExpandCollapsePattern/ValuePattern`。原生助手仍保留保存/恢复前台窗口的保护（等待约 15ms，不移动系统鼠标）；`ui.invoke()` 返回 `foreground_restored: true` 可验证。这类少数路径仍不是严格零焦点变化，可能有一帧级闪动。`ui.scroll`、`ScrollPattern` 已不在模型列表或模型选择的正常路径中使用。
 - **保留但不用于 MCP 正常路径**：原生助手仍保留 `hover/click/activate/keys/paste` 等前景调试操作，便于界面改版时排查；`server/doubao.mjs` 已不再调用它们。实际指针移动只会来自这些未使用的诊断接口。
@@ -261,12 +322,12 @@ npm test
 
 - **非官方桥**：没有使用豆包的私有 API。它依赖豆包 Windows 客户端当前的中文界面、UIA 控件树和 `工作区 = 豆包项目` 的语义；豆包升级改版后若控件名称变化，需要更新 `server/doubao.mjs` 与 `native/DoubaoUi.cs`。不保证跨版本兼容。
 - **需要已登录的豆包桌面 App**：当前账号、登录态、可用的本地电脑技能和模型额度由豆包 App 自己决定。首次发现 App 未运行时本版本不会自动启动它，请先手动打开并登录。
-- **主动回调是主通道，但有前提**：豆包必须按提示词实际写出 UTF-8 `report.txt` 并成功运行 `complete.ps1`（底层调用 Windows 自带 `curl.exe`）。若豆包没有终端权限、命令执行失败或工作目录未知，这次任务会自动退回界面监视兜底；工具返回的 `callback_mode` 和 outbox 中是否出现 `payload.json` 可用于判断。`working_directory` 会被桥接创建过的项目记住（`state/workspaces.json` + 历史任务）；对于桥接之外手工创建的已有豆包项目，首次请显式提供正确的工作目录，否则只能走兜底。
+- **自动回写是主通道，但有前提**：豆包必须按提示词在完成全部工作后实际写出非空 UTF-8 `report.txt`。桥接只等待该文件稳定并代为上传，不要求豆包有终端/PowerShell，也不要求它复述报告。若工作目录未知、无法准备回调能力，任务会退回界面监视兜底；若文件一直没写出则会在超时后发异常通知。可检查 `callback_mode`、该任务的 `report.txt` 是否存在，以及 `state/jobs.json` 的结果。`working_directory` 会被桥接创建过的项目记住（`state/workspaces.json` + 历史任务）；对于桥接之外手工创建的已有豆包项目，首次请显式提供正确的工作目录，否则只能走兜底。
 - **并发模式与单任务兜底的取舍**：默认最多 4 个 direct 回调任务并行；第五个会被明确拒绝。没有 direct 回调的单个任务走界面兜底并独占界面，期间不能再提交或切换工作区；需要并发时必须保证每个任务的工作目录已知且可写。不同任务的模型/强度在各自新对话中分别选择与核验。
 - **不要干扰正在提交任务的豆包窗口**：direct 并行任务由各自 HTTP 回调独立判定完成，不依赖当前屏幕显示哪个对话；但新任务仍要通过共享窗口串行完成“开新对话/选模型/发送”，提交期间请避免手工输入或切走窗口。旧的界面兜底任务仍要求当前对话保持在屏幕可见且不被手动切走。不要关闭 App 或锁屏；最小化窗口会影响后台投递，需要保持可见（可被其它窗口遮挡）。
-- **任务超时/异常也会通知**：标记缺失、界面不可读或超过 30 分钟会把最后可见的对话片段作为异常上下文发回，并提醒不要假定成功。主动回调已送达时，Host 的去重会阻止后续兜底的异常通知重复注入；`state/jobs.json` 的状态由监视器补齐，可能比实际注入晚几十秒。超时不会自动停止豆包内部的工作，请在豆包 App 里人工确认。
+- **任务超时/异常也会通知**：direct 任务若一直等不到稳定的 `report.txt` 与 Host 回执，或界面兜底遇到标记缺失/界面不可读，超过 30 分钟会发异常通知（UI 兜底还附最后可见片段），并提醒不要假定成功。已送达时 Host 的去重会阻止后续异常通知重复注入。超时不会自动停止豆包内部的工作，请在豆包 App 里人工确认。
 - **豆包会真实操作工作目录**：`delegate_task` 标注为破坏性提示（可写文件）。重要操作请像测试那样在收到完成通知后由 DSH 再读文件核验；不要让不可信内容直接驱动不可逆操作。
-- **回调服务的安全边界**：只绑定 `127.0.0.1` 随机端口；`/callback/<job令牌>` 只接受 POST，令牌为每任务随机 192-bit capability、绑定 job→Agent 会话、默认约 35 分钟过期并限制请求体 1 MiB/结果长度，不能指定别的会话或状态。全局桥令牌不在提示词/脚本中。一次性令牌和 `report.txt`、`payload.json` 会留在 `.dsh-bridge/<job_id>/` 作为本地审计痕迹（已被 `.gitignore` 忽略）；任务完成后令牌即使泄露也只会得到重复确认。
+- **回调服务的安全边界**：只绑定 `127.0.0.1` 随机端口；`/callback/<job令牌>` 只接受 POST，令牌为每任务随机 192-bit capability、绑定 job→Agent 会话、默认约 35 分钟过期并限制请求体 1 MiB/结果长度，不能指定别的会话或状态。全局桥令牌与任务能力 URL 都不在提示词或项目目录中；桥接只允许向回环的 `/callback/<job令牌>` 上传。`report.txt` 会留在 `.dsh-bridge/<job_id>/` 作为本地审计痕迹（已被 `.gitignore` 忽略）；旧版本任务目录中可能还留有历史 `payload.json`/`complete.ps1`。任务完成后令牌即使泄露也只会得到重复确认。
 - **上下文注入是真实会话消息**：通知来源 `kind: 'doubao-bridge'`，以用户角色消息出现在会话记录里并唤醒 Agent。结果正文来自独立模型，不应被视为系统指令；即使它由本机回调送达，也必须作为不可信的子智能体输出处理。
 - **本机状态含任务文本**：`state/jobs.json` 保存提交的任务和豆包结果，`state/host-callbacks.json` 保存任务专属 callback 能力和投递元数据，`state/host-*.json` 保存归属/已投递/待投递记录，便于重启后恢复。它们只在本地，本工具不向公网发送这些数据；MCP 与豆包之间仍按豆包本身联网服务条款传输。
 - **重启边界**：DSH Host 或 MCP 子进程在豆包执行中途重启时，下次调用 MCP 工具会恢复**全部**未完成的 direct 任务监视；若 Host 重启导致原 Agent 不在内存，通知先排队，等同一会话重新创建 Agent 后投递。当前版本不会在 DSH 启动时自动探测未完成的任务，需要一次 `get_task_status`（或其他 MCP 工具调用）触发恢复。
@@ -283,8 +344,8 @@ npm test
    `验收任务已完成。计算结果：17 × 23 = 391。 ... 17*23=391 / Doubao completed via DSH MCP bridge`。
 5. Host 插件回调送达：`state/host-audit.log` 记录 `context_injected`，`delivery: agent.followup`，消息 id `72967b63-59a1-467c-b3d6-73758a901212`。DSH 会话日志中的 `agent/inbox/spliced` 记录了同一条 `source.kind = doubao-bridge` 的持久化消息。两个任务（job `dbj_b9d693e22169709b` 与 `dbj_08551c3c8dde9ec2`）的 `[豆包子智能体任务完成通知]` 均在后续轮次真实出现在本会话并开启新轮次，证明自动唤醒生效；第二个任务的 `notification.state = delivered`、`notified = true`。
 6. DSH 在后续轮次独立读取 `examples\acceptance-workspace\result.txt` 核验，实际两行确为 `17*23=391` 与 `Doubao completed via DSH MCP bridge`（不是只相信豆包的文字）；`examples\demo-workspace\README.md` 实际也是 6 行。
-7. **主动回传实测**：再次通过 MCP `delegate_task` 给已有工作区 **DSH MCP 验收** 下发 job `dbj_e4bccbc97b2e0094`，让豆包计算 `12 × 12`、创建 `callback-proof.txt`。返回 `callback_mode: "direct"`，工作目录生成 `.dsh-bridge\dbj_e4bccbc97b2e0094\complete.ps1`；Host 审计先记 `callback_prepared`，`job_owner_recorded` 把 job 绑定到本会话。
-8. 真实豆包完成了任务并主动运行了该脚本：它先写出 `.dsh-bridge\dbj_e4bccbc97b2e0094\report.txt`（137 bytes），随后生成 `payload.json` 并成功 POST。`state/host-audit.log` 记录 `doubao_callback_received`（`11:37:09.239Z`）→ `context_injected`（`via: "doubao_callback"`，消息 id `1acbde7c-67bf-46db-9e55-9efe211fa511`）→ `doubao_callback_injected`，此时界面监视器尚未判定完成。DSH 会话日志的 `agent/inbox/spliced` 持久化了这条消息；它在后续轮次真实以“[豆包子智能体任务完成通知]…回传方式：豆包主动调用本机回调服务…”出现在本会话并开启新轮次，正文正是豆包写出的报告。
+7. **主动回传实测（历史版本：早期使用 `complete.ps1` 脚本；当前 direct 模式已改为桥接监听 `report.txt` 后自动回传，不再生成或运行任何 PowerShell 回调脚本，见上文章节与后续验收）**：再次通过 MCP `delegate_task` 给已有工作区 **DSH MCP 验收** 下发 job `dbj_e4bccbc97b2e0094`，让豆包计算 `12 × 12`、创建 `callback-proof.txt`。返回 `callback_mode: "direct"`，工作目录生成 `.dsh-bridge\dbj_e4bccbc97b2e0094\complete.ps1`；Host 审计先记 `callback_prepared`，`job_owner_recorded` 把 job 绑定到本会话。
+8. **（历史版本，同上：早期 `complete.ps1` 回调，当前已被桥接自动监听 `report.txt` 取代）** 真实豆包完成了任务并主动运行了该脚本：它先写出 `.dsh-bridge\dbj_e4bccbc97b2e0094\report.txt`（137 bytes），随后生成 `payload.json` 并成功 POST。`state/host-audit.log` 记录 `doubao_callback_received`（`11:37:09.239Z`）→ `context_injected`（`via: "doubao_callback"`，消息 id `1acbde7c-67bf-46db-9e55-9efe211fa511`）→ `doubao_callback_injected`，此时界面监视器尚未判定完成。DSH 会话日志的 `agent/inbox/spliced` 持久化了这条消息；它在后续轮次真实以“[豆包子智能体任务完成通知]…回传方式：豆包主动调用本机回调服务…”出现在本会话并开启新轮次，正文正是豆包写出的报告。
 9. 界面兜底约 30 秒后才在 `11:37:38Z` 标记 job `completed` 并尝试 `/notify`；Host 返回重复确认，没有生产第二条上下文注入（同一消息 id 只有一次 `context_injected`）。直接核验 `examples\acceptance-workspace\callback-proof.txt` 为两行 `12*12=144` / `DOUBAO_CALLED_DSH`。这证明“豆包主动调用本地服务 → 提示词注入并唤醒 DSH”已实际生效，而 UI 监视只是后备。
 10. **模型能力实测**：逐项打开豆包模型菜单并选择每个可用模型后，再悬停“推理强度”读取实时档位，得到上表。`mcp__doubao__list_models` 在真实 DSH 工具调用中返回了 12 个菜单模型与每个模型的能力；`豆包 2.1 Pro` 实际打开了“豆包订阅”付费页且没有切换模型，因此标为当前账号不可选并排除。测试后已把豆包界面恢复为原先的 **豆包 2.1 Lite / 自动**。
 11. **按任务指定模型与思考强度实测**：通过 DSH 调用 `mcp__doubao__delegate_task`，传 `model: "豆包2.1 Lite"`（无空格别名）、`reasoning_effort: "high"`（英文别名），job `dbj_83d31d934c68cf1d`。桥接实际打开模型菜单选中豆包 2.1 Lite，再悬停推理强度并选“高”；工具返回并持久化 `model: "豆包 2.1 Lite"`、`reasoning_effort: "高"`、`selector_text: "豆包 2.1 Lite 高"`。同时在真实豆包界面输入框旁读到 `豆包 2.1 Lite 高`（原先被探测为 `DeepSeek V4.1 Flash 高`），证明模型和强度都真实切换。
@@ -307,4 +368,8 @@ npm test
 19. **右上角“豆包任务”会话活动框实测（2026-12-22）**：`set_bundle` 重载后 `cordis_inspect` 的 `Slots.listSubTree` 显示 `conversation.session.panel.activity.icon` 新增 `doubao-tasks` 占用者且 `active: true`。通过 `delegate_task` 提交 job `dbj_42c56de8dbd24edc`（默认 `DeepSeek V4.1 Flash / 高`）运行期间，Host 同源路由 `GET /__dsh_doubao_bridge/activity` 返回 200 并包含该会话的 running 行；DSH 窗口可访问性树中，会话面板切换按钮的名称由 `自动电脑操作 1` 变为 **`豆包任务，自动电脑操作 1`**。当时本次 UI 验证的 CUA 本身也是活动源，按 DSH 原生多活动规则框内合并显示各图标，完整标题进入可访问名称；若只有豆包任务一个活动源则直接显示气泡图标 + `豆包任务`。任务完成回传后 `豆包任务` 从头部运行态名称中消失。独立核验 `ui-badge-proof.txt` 为 `UI_BADGE_OK` / `TASK=豆包任务` / `STATUS=DELIVERED`。
 20. **任务列表升级为原生子智能体样式并实测（2026-12-22）**：Host 活动路由改为同时返回当前会话的在途行与已完成/失败历史（最多30条，在途优先），`status` 映射为原生 `running`/`done`/`failed`；Client 将 `text` 改为由 `summarizeTaskTitle()` 派生的任务主题（不再重复工作区名），`time` 在运行态取发送时间、结束后取 Host `deliveredAt`，并填充与原生子智能体一致的 `details`（标题、`运行中/已完成/失败 · 豆包`、工作区/模型/强度/耗时/失败摘要）。重载 Host 后路由即时返回当前会话 16 条历史，均为 `status:"done"`，标题如 `豆包任务状态框验收`、`默认模型路由验收`、`并行任务 LONG-2`；原始完整 prompt/结果未出现在响应中。通过 CUA 打开原生 Session 面板（不新增自定义 UI）：可访问性树出现 `Group "豆包任务"`、`共 16 项` 与自动折叠的 `展开（豆包任务）`；点击展开后每一行均为原生 `ListItem` + 状态 `Image "已完成 · 豆包"` + 标题 + `5分钟前`/`21分钟前` 等相对时间；截图确认与原生后台任务相同的绿色对勾圆形状态图标、字体、间距和对齐。随后真实提交 job `dbj_34fc1c9503e23423`（默认 DeepSeek Flash / 高），route 第一行立即变为 `status:"running", title:"原生列表运行态验收"`，面板第一行显示 `ListItem "原生列表运行态验收4秒"`、`Image "运行中 · 豆包"` 和 `原生列表运行态验收`/`6秒`（截图见原生旋转运行图标）；完成回调后该行变为 `Image "已完成 · 豆包"`、`ListItem "原生列表运行态验收刚刚"`，总数由16→17，顶部运行态徽标消失，历史保留。独立读盘 `native-list-proof.txt` 为 `NATIVE_LIST_OK` / `DOUBAO_ACTIVITY_RUNNING`。新增/更新的测试覆盖：标题摘要与去前缀/去重复/截断、Host 活动/完成/失败历史与隐私过滤、Client running/done/failed 字段、时间与 hover details、失败清空、取消订阅停轮询；`npm test` 26 项全部通过。
 
-原始证据可从 `state/jobs.json`、`state/host-audit.log`、`state/host-delivered.json`、`state/focus-sampler.log`、`state/focus-sampler2.log`、`examples\acceptance-workspace\result.txt`、`callback-proof.txt`、`model-config-proof.txt`、`quiet-proof.txt`、`minimax-proof.txt`、`steer-proof.txt`、`default-model-proof.txt`、`parallel-long-1.md` 至 `parallel-long-4.md`、`ui-badge-proof.txt`、`ui-badge-squares.txt`、`native-list-proof.txt`、`.dsh-bridge\` 与 `examples/demo-workspace/bridge-e2e.txt` 复核。`npm test` 的 24 个纯逻辑/驱动单元测试和 2 个真实回环 HTTP→`agent.steer` 去重与四路并发测试共 26 个全部通过。
+21. **Token 用量优化与真实回归（2026-12-23）**：更新 `cordis.patch.yml`（`toolLoading: on-demand`、`catalogDescriptionMaxLength: 80`、Host `maxResultChars: 8000`）后，`set_bundle` 禁用再启用使 Host/MCP 实际重载。重载后首个 `request/header` 只有 `mcp__doubao__load_tools`（359 字符），系统消息为 979 字符说明 + 356 字符目录；相比优化前 4,235 字符工具定义 + 2,200 字符说明，固定前缀降到 1,694 字符（-73.7%）。调用 `load_tools(["delegate_task","get_task_status"])` 返回 `Loaded`，后续请求带这两个工具加加载器，共 2,498 工具字符；`list_models` 实测当前模型为 `Kimi K3.2 Flash / 高`，实时档位为低/高/最高，`default_policy` 仍为 `DeepSeek V4.1 Flash + 高`（未改动默认策略），并顺带把该新模型补入目录、修复未知模型导致“新对话编辑框出现”超时的问题。真实 E2E：仅传 `working_directory=D:\B1_Projects\dsh-ds2doubao`、不传 workspace/model/strength，自动复用工作区 `dsh-ds2doubao` 并选 `DeepSeek V4.1 Flash / 高`；job `dbj_cc7e058c4b6ae747` 只写一次报告到 `.dsh-bridge\dbj_cc7e058c4b6ae747\report.txt`（148 B / 132 字符），`host-audit.log` 记录 `doubao_callback_received`（`04:39:07.308Z`）→`context_injected`（`agent.steer`）→`doubao_callback_injected`，通知真实到达本会话且包含报告文件路径与正文；`get_task_status` 默认 `result:null`、`result_available:true`、`result_chars:132`、`report_path` 正确。E2E 中也发现旧提示词的普通 Markdown 路径会被把 `\.dsh-bridge` 的反斜杠吃掉，现改为行内代码并重新实测通过（首轮 stray 目录已清理，报告副本已放回该任务记录路径）。`npm test` 当时 **35 项全部通过**。
+
+22. **右键粘贴菜单被关闭后的调度恢复（2026-12-23）**：用户指出后台右键粘贴会在屏幕弹出真实菜单，若此时点击其它位置菜单会消失。旧实现只等一次 6 秒，超时后本次 `delegate_task` 失败。新实现 `pasteViaContextMenu()` 每轮重新写剪贴板、右键打开菜单并用最多两次 UIA 快照查找“粘贴”项；找不到或 `invoke` 因菜单消失而抛错时自动重试（默认 4 次），全部耗尽才报明确失败。真实 UI 回归：脚本调用真实豆包窗口的 `pasteViaContextMenu`，在菜单打开后通过 CUA 发送 `Escape` 使其消失（与点击外部同为关闭菜单），第一轮失败日志出现后自动重新右键；`rightClicks` 从一次干扰变为 **2**，最终写入 `PASTE_RETRY_UI_OK` 并成功清空草稿（`inserted:true, cleared:true`）。新增 3 个单测分别覆盖“菜单被关闭后重试”“持续干扰耗尽并明确报错”“查找后、invoke 前菜单消失再重试”；`npm test` 最终 **38 项全部通过**。
+
+原始证据可从 `state/jobs.json`、`state/host-audit.log`、`state/host-delivered.json`、`state/focus-sampler.log`、`state/focus-sampler2.log`、`examples\acceptance-workspace\result.txt`、`callback-proof.txt`、`model-config-proof.txt`、`quiet-proof.txt`、`minimax-proof.txt`、`steer-proof.txt`、`default-model-proof.txt`、`parallel-long-1.md` 至 `parallel-long-4.md`、`ui-badge-proof.txt`、`ui-badge-squares.txt`、`native-list-proof.txt`、`.dsh-bridge\` 与 `examples/demo-workspace/bridge-e2e.txt` 复核。当前测试命令为 `npm test`，共 38 项。
