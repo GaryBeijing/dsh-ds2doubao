@@ -8,7 +8,8 @@
 
 - 已安装到 DSH `desktop` profile，bundle 名为 `@local/dsh-doubao-bridge`，安装结果 `application: applied`。
 - 公开源码仓库：<https://github.com/GaryBeijing/dsh-ds2doubao>（PUBLIC，默认分支 `main`）。仓库按 DSH `0.3.0-rc.4` 官方 bundle 格式声明元数据，并跟踪预编译的 `bin/DoubaoUi.exe`；本地发布产物在 `release/`（已忽略，不入库）。
-- DSH 已按需接入 5 个 `mcp__doubao__*` 工具：未使用时不向模型发送完整 schema，调用前用 `mcp__doubao__load_tools` 加载（通常只需加载 `delegate_task`）。精简后的说明与目录只在需要时付出成本，见下文“Token 用量优化”。
+- DSH 已按需接入 6 个 `mcp__doubao__*` 工具：未使用时不向模型发送完整 schema，调用前用 `mcp__doubao__load_tools` 加载（通常只需加载 `delegate_task`；必须同轮等结果时再加 `wait_task`）。精简后的说明与目录只在需要时付出成本，见下文“Token 用量优化”。
+- **等待方式**：`delegate_task` 后若只剩等待，直接结束本轮即可，完成通知会自动唤醒会话，**不需要 sleep 或轮询**；只有必须在同一轮拿结果时才用一次性的 `wait_task`（默认 120 秒，最多 180 秒，在 MCP 服务端等待，不消耗等待期 token）。详见“等待方式：结束本轮，或用一次 wait_task”。
 - 已用真实豆包 App 端到端验证：创建项目工作区、附加本地目录、写入项目指令、**选择模型与思考强度**、发送任务、豆包读写工作区文件、**桥接读取 `report.txt` 并自动回传报告**、服务自动注入 DSH 上下文并唤醒会话。界面监视兜底与去重也已验证。
 - **同一豆包项目多对话并发已实测**：默认最多同时执行 **4** 个豆包子任务（可通过环境变量调高，最高 32）；每个任务独立新对话、独立 job_id、独立 HTTP 回调与独立 DSH 通知。2026-12-22 真实四路并行一次通过，四个任务都进入了 `running`，各自在发送后约 72–86 秒完成且报告/文件没有串话。验收记录见末尾第 16 项。
 - **工作区自动路由**：用户未主动指定工作区时，模型不需要反问或强制预查。只传 `working_directory` 且命中已记录目录时自动复用其工作区；全新项目由模型起简洁名称并同时传 `workspace + working_directory`；行为见下方说明。
@@ -47,7 +48,7 @@ direct 主路径的提示词不再要求豆包执行回调命令，也不再要�
 
 ## MCP 工具
 
-安装后 DSH 中按需暴露 5 个 `mcp__doubao__*` 工具。`toolLoading: on-demand` 时系统提示只列 5 行摘要（每行最多 80 字符）和加载器 `mcp__doubao__load_tools`；模型先用它加载本次需要的工具（通常只需 `delegate_task`）。已加载清单仅对当前 Agent 生效，子智能体、fork 和恢复后的会话不继承，需要重新加载。
+安装后 DSH 中按需暴露 6 个 `mcp__doubao__*` 工具。`toolLoading: on-demand` 时系统提示只列 6 行摘要（每行最多 80 字符）和加载器 `mcp__doubao__load_tools`；模型先用它加载本次需要的工具（通常只需 `delegate_task`；必须同轮等结果时再加载 `wait_task`）。已加载清单仅对当前 Agent 生效，子智能体、fork 和恢复后的会话不继承，需要重新加载。
 
 | 工具 | 作用 |
 |---|---|
@@ -55,7 +56,8 @@ direct 主路径的提示词不再要求豆包执行回调命令，也不再要�
 | `mcp__doubao__list_models` | 只读返回当前模型/强度、实时可用档位和能力目录。仅当用户询问可用模型/档位或选择失败时调用；指定模型/强度可直接传给 `delegate_task`。返回体已去掉重复的 `advertised_models` 与扫描计数。 |
 | `mcp__doubao__open_workspace` | 仅用于用户要求**预先准备工作区、不发送任务**的场景：确保工作区存在并打开项目内新对话。正常委派不需要先调用它。 |
 | `mcp__doubao__delegate_task` | **核心工具**。立即提交任务并返回 `job_id/status/workspace/working_directory/created_workspace/model/reasoning_effort/callback_mode/active_jobs/max_concurrency/notification`。`workspace` 可省略：`working_directory` 命中已记录工作区时自动复用；新项目仍需 `workspace + working_directory`。`model` 省略时维持原策略 `DeepSeek V4.1 Flash + 高`（无可用 Flash 回退“自动”）；用户显式指定的模型/强度直接使用，无需预查。支持同项目多对话并行，默认上限 4。 |
-| `mcp__doubao__get_task_status` | 按 `job_id` 查询状态、通知状态和报告元数据，只读。已注入的报告默认不再返回正文，只返回 `result_chars`、`result_available`、`report_path`；确需重读时显式传 `include_result: true`。 |
+| `mcp__doubao__get_task_status` | 按 `job_id` 查询一次状态快照、通知状态和报告元数据，只读。**不是等待工具，不要轮询或循环查询**；需要同轮阻塞等待请用 `wait_task`。已注入的报告默认不再返回正文，只返回 `result_chars`、`result_available`、`report_path`；确需重读时显式传 `include_result: true`。 |
+| `mcp__doubao__wait_task` | **一次性服务端阻塞等待**：等待 `job_id` 终态或 `timeout_ms` 到期（默认 `120000`，最大 `180000`）。仅在必须在同一轮拿结果时调用一次；普通委派应直接结束本轮等完成通知。默认不重复返回报告正文（通知仍会由 Host 在下一步送达）；超时返回 `wait_timed_out: true` 和当前 `running` 状态，不要循环重试。只读，不取消或修改任务。 |
 
 工具结果同时带 MCP `structuredContent`（供 Host 读取 `job_id` 与状态，不重复进入模型上下文）和文本。桥接只为豆包拼接固定角色、工作目录、执行/回执模板；`prompt` 参数应只写本任务特有的目标、对象与验收条件（建议 1–5 句，已有资料用路径引用，不复述模板或粘贴长文档）：
 
@@ -63,6 +65,18 @@ direct 主路径的提示词不再要求豆包执行回调命令，也不再要�
 - **单次回报（主通道）**：知道工作目录时，提示词只要求豆包把最终报告以 UTF-8 **一次写入** `.dsh-bridge\<job_id>\report.txt`，最终回复一句简短确认即可；不运行回调脚本、不复述报告全文、不输出标记。桥接 watcher 确认文件大小与 mtime 稳定（默认 1.2 秒）后读取并在本机 POST 到任务专属 URL；Host 收到后立即 `agent.steer` 注入 next-step。返回 `callback_mode: "direct"`。每个任务独享路径，不互读报告。
 - **完成标记与界面监视（仅兜底）**：只有工作目录未知、无法准备报告路径时，提示词才要求把报告放在 `[[DSH_RESULT_BEGIN:job_id]]` 与 `[[DSH_TASK_DONE:job_id]]` 之间；监视器确认结束标记不是提示词回显、界面连续稳定后 `/notify`。direct 任务不读取屏幕。
 - **并发与去重**：多个任务各自用独立 `report.txt` 与回调能力并行完成；Host 按 `job_id` 独立记录是否已投递并分别 `agent.steer`。同一任务的兜底与自动回传先到者注入，后到者得到重复确认。
+
+## 等待方式：结束本轮，或用一次 wait_task
+
+这是本插件推荐的等待模型，也与 DSH 官方 Agent Teams / subagent 的异步方式一致：
+
+- **首选：提交后若没有独立工作，直接结束本轮。** MCP 进程继续在后台等待 `report.txt` 与 Host 回执；完成时 Host `agent.steer` 写入 next-step；当前轮已空闲时自动开新轮。等待期间不产生任何模型 token。
+- **有独立工作就继续做**（编码、文档、验收其它部分），不需要额外的 `sleep` 或查询步骤。
+- **不要** `Start-Sleep` / `sleep` 后重新生成一次回复，也不要循环调用 `get_task_status`：每次工具返回都会形成新的模型回合并重发上下文，浪费 token。复杂发布任务中曾用这种旧式轮询，已改为本节方案。
+- 只有必须在同一轮拿结果时，才调用一次 `mcp__doubao__wait_task(job_id, timeout_ms)`。它在 MCP 服务端等待终态或超时（内部按 250ms 间隔读取本地回执，不占用模型等待期 token）；默认 120 秒、最大 180 秒，低于 MCP `toolCallTimeoutMs` 240 秒。返回时完成通知会由 Host 在下一步送达，默认不重复返回报告正文。
+- 若 `wait_task` 返回 `wait_timed_out: true`（任务仍在 `running`），**不要反复 wait**；一般应结束本轮等完成通知，或先做其它工作。
+- 多任务：一次提交多个后结束本轮；完成通知按 `job_id` 独立到达。
+- 与官方 Agent Teams 的对应：`subagent` 启动即返回，子智能体完成通知在父空闲时开新轮；`wait_agent(timeout_ms)` 是单次阻塞等待 inbox，而不是轮询；`team_task_*` 的任务变更不会结束 `wait_agent` 或唤醒空闲 owner，需要别人行动时用 `send_message`；`workflow` 在工具内部完成 fan-out/等待，仅在显式要求大型编排时使用。
 
 ## 并发执行（同一项目多个会话）
 
@@ -224,10 +238,10 @@ DeepSeek 会调用 `mcp__doubao__delegate_task`。在返回的 `callback_mode: "
 ### 三种安装方式
 
 1. **Git URL（推荐，自包含）**：在 **Plugins → Add plugin** 填入 `https://github.com/GaryBeijing/dsh-ds2doubao`（或 `github:GaryBeijing/dsh-ds2doubao`，固定版本可在末尾加 `#<完整 40 位提交>`）。仓库直接包含全部运行文件、原生 helper `bin/DoubaoUi.exe`、`native/DoubaoUi.cs` 及构建脚本，没有 `prepare`/编译步骤；pnpm 安装时会按 `package.json` 自动装上唯一的生产依赖 `@modelcontextprotocol/sdk@1.32.3`。`cordis.patch.yml` 在加载时相对已安装包解析路径，不依赖本机绝对路径。
-2. **npm tarball（推荐用于离线/直接安装）**：在 **Plugins → Add plugin** 选择或填入 `release/dsh-doubao-bridge-0.1.0.tgz` 的绝对路径（等价于 `dsh plugin --profile <name> add <绝对路径>.tgz`）。这是 `npm pack` 生成的标准 npm 包结构（包内为 `package/…`），包内 `files` 清单包含全部运行文件；pnpm 会同时安装 `@modelcontextprotocol/sdk`。
-3. **ZIP（本地目录）**：把 `release/dsh-doubao-bridge-0.1.0.zip` 解压到任意目录，顶层得到 `dsh-doubao-bridge-0.1.0/` 这个 bundle 根目录；在 **Plugins → Add plugin** 选择该目录（本地目录在 profile 中以 `link:` 引用，不复制文件）。由于本地链接不会替它安装依赖、ZIP 也不携带 `node_modules`，首次使用前请在该目录执行一次 `npm ci --omit=dev`（或 `npm install --omit=dev`）以安装 `@modelcontextprotocol/sdk`。DSH `0.3.0-rc.4` 的 Add plugin **不直接接受 `.zip`**，必须先解压。
+2. **npm tarball（推荐用于离线/直接安装）**：在 **Plugins → Add plugin** 选择或填入 `release/dsh-doubao-bridge-0.1.1.tgz` 的绝对路径（等价于 `dsh plugin --profile <name> add <绝对路径>.tgz`）。这是 `npm pack` 生成的标准 npm 包结构（包内为 `package/…`），包内 `files` 清单包含全部运行文件；pnpm 会同时安装 `@modelcontextprotocol/sdk`。
+3. **ZIP（本地目录）**：把 `release/dsh-doubao-bridge-0.1.1.zip` 解压到任意目录，顶层得到 `dsh-doubao-bridge-0.1.1/` 这个 bundle 根目录；在 **Plugins → Add plugin** 选择该目录（本地目录在 profile 中以 `link:` 引用，不复制文件）。由于本地链接不会替它安装依赖、ZIP 也不携带 `node_modules`，首次使用前请在该目录执行一次 `npm ci --omit=dev`（或 `npm install --omit=dev`）以安装 `@modelcontextprotocol/sdk`。DSH `0.3.0-rc.4` 的 Add plugin **不直接接受 `.zip`**，必须先解压。
 
-> 说明：`release/` 下的两个包是本地构建产物，不提交进 Git。Git URL 安装与 tgz 安装都会由 pnpm 安装 `dependencies`；ZIP 本地目录方式需要用户自行执行上面的 `npm ci --omit=dev`。插件仍需本机已安装 Node.js（默认使用 `C:\Program Files\nodejs\node.exe`，可用环境变量 `DOUBAO_BRIDGE_NODE` 覆盖）以及已登录并开启工作模式的 Windows 豆包桌面 App。
+> 说明：`release/` 下的包是本地构建产物，不提交进 Git；当前版本为 `0.1.1`（更新了等待方式 / `wait_task`），上一版 `0.1.0` 产物仍保留在同一目录。Git URL 安装与 tgz 安装都会由 pnpm 安装 `dependencies`；ZIP 本地目录方式需要用户自行执行上面的 `npm ci --omit=dev`。插件仍需本机已安装 Node.js（默认使用 `C:\Program Files\nodejs\node.exe`，可用环境变量 `DOUBAO_BRIDGE_NODE` 覆盖）以及已登录并开启工作模式的 Windows 豆包桌面 App。
 
 ## 配置
 
@@ -235,9 +249,9 @@ DeepSeek 会调用 `mcp__doubao__delegate_task`。在返回的 `callback_mode: "
 
 | 配置 | 当前值 | 说明 |
 |---|---|---|
-| `toolCallTimeoutMs` | `240000` | 单次 MCP 工具调用上限；首次创建工作区要操作多个界面，留足时间。 |
+| `toolCallTimeoutMs` | `240000` | 单次 MCP 工具调用上限；首次创建工作区要操作多个界面，留足时间。`wait_task` 最大等待 180000ms，留出 60 秒操作余量。 |
 | `startupTimeoutMs` | `30000` | 初始连接/工具发现预算。 |
-| `toolLoading` | `on-demand` | 未使用时只下发加载器与 5 行目录摘要；用 `mcp__doubao__load_tools` 按 Agent 加载。 |
+| `toolLoading` | `on-demand` | 未使用时只下发加载器与 6 行目录摘要；用 `mcp__doubao__load_tools` 按 Agent 加载。 |
 | `catalogDescriptionMaxLength` | `80` | 按需目录每行最多 80 字符，只取工具描述首行。 |
 | Host `maxResultChars` | `8000` | 单条完成通知内联报告的最大字符数；超出会截断，但通知保留 `report.txt` 绝对路径供按需读取。 |
 | `reconnect` | 500ms 起、最多 10000ms、10 次 | MCP stdio 子进程退出后的重连。 |
@@ -257,19 +271,20 @@ Host 行的 `stateDir` 必须和 MCP 的 `DOUBAO_BRIDGE_STATE_DIR` 指向同一�
 
 ### 1. DeepSeek 端
 
-| 指标（同一安装、同一测量口径） | 优化前 | 优化后 |
+| 指标（同一安装、同一测量口径） | 优化前 | 当前（0.1.1，含 `wait_task`） |
 |---|---:|---:|
-| MCP `instructions`（提交给服务器的原文） | 2,176 字符 / 5,166 B | **955 字符 / 2,085 B**（-56.1%） |
-| 五个工具定义合计（`tools/list` JSON） | 4,175 字符 | **3,166 字符**（-24.2%） |
-| 会话中实际系统说明（含 `### MCP server: doubao` 标题） | 2,200 字符 | **979 字符** |
-| 未使用豆包的会话实际携带的豆包前缀（按需加载） | 2,200 + 4,235 = **6,435 字符** | 979 说明 + 356 目录 + 359 加载器 = **1,694 字符**（**-73.7%**） |
-| 加载 `delegate_task` 一个工具后 | — | 359 + 1,646 + 979 + 356 = **3,340 字符**（比旧的常驻全部工具再低 **48.1%**） |
-| 加载 `delegate_task` + `get_task_status` 后（本验收会话实测） | — | 2,498 + 979 + 356 = **3,833 字符**（仍低 **40.4%**） |
+| MCP `instructions`（提交给服务器的原文） | 2,176 字符 / 5,166 B | **1,048 字符 / 2,302 B**（-51.8%） |
+| 工具定义合计（`tools/list` JSON） | 4,175 字符（5 个） | **3,903 字符（6 个；其中 `wait_task` 660；原 5 项合计 3,243）** |
+| 会话中实际系统说明（含 `### MCP server: doubao` 标题） | 2,200 字符 | **1,072 字符** |
+| 未使用豆包的会话实际携带的豆包前缀（按需加载） | 2,200 + 4,235 = **6,435 字符** | 1,072 说明 + 421 目录 + 359 加载器 = **1,852 字符**（**-71.2%**） |
+| 加载 `delegate_task` 一个工具后 | — | 359 + 1,697 + 1,072 + 421 = **3,549 字符**（比旧的常驻全部工具再低 **44.9%**） |
+| 加载 `delegate_task` + `get_task_status` 后 | — | 359 + 1,697 + 495 + 1,072 + 421 = **4,044 字符**（仍低 **37.2%**） |
 
 - `cordis.patch.yml` 改用 DSH 官方 `toolLoading: on-demand`、`catalogDescriptionMaxLength: 80`。没有调用豆包的会话只承担加载器、短目录摘要和精简说明；调用方先用 `mcp__doubao__load_tools` 加载实际需要的工具（通常只需 `delegate_task`）。实测 DSH `0.3.0-rc.4` 上加载成功，并只在当前 Agent 生效。
 - 删除强制 `list_models` / `list_workspaces` 预调用：用户显式指定的模型/强度直接传给 `delegate_task`；`working_directory` 命中 `state/workspaces.json` 或历史任务时自动复用工作区（`workspace` 可省略）。`list_workspaces` 只在用户要查看/挑选或不确定时调用，`list_models` 只在询问档位或选择失败时调用。`list_models` 返回去掉了重复的 `advertised_models` 与扫描计数。
 - `delegate_task` 返回精简为必要字段（去掉 `sent_at`、`callback_script`、`completion_marker` 和长篇引导），通知文案明确“无需轮询或重复提交”。`get_task_status` 对已注入的任务默认只给 `result_chars` / `result_available` / `report_path`，只有 `include_result: true` 才再次返回正文。
 - 完成通知去掉“来源/回传方式/再查状态”的固定壳，保留任务 ID、状态、工作区、工作目录、报告文件绝对路径和报告正文。Host `maxResultChars` 默认值 `24000` → **`8000`**；典型短报告不受影响，超长报告仍可在通知头查到落盘路径并按需读取，最坏情况下每条通知的持久正文减少约三分之二。
+- **0.1.1 等待方式**：新增按需加载的 `wait_task(job_id, timeout_ms)`；推荐仍是提交后结束本轮等完成通知唤醒（等待期 0 模型 token）。只有必须同轮等待时才一次阻塞，不自旋、不循环查询。
 
 ### 2. 豆包端
 
@@ -290,7 +305,7 @@ Host 行的 `stateDir` 必须和 MCP 的 `DOUBAO_BRIDGE_STATE_DIR` 指向同一�
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-native.ps1
 ```
 
-测试（38 项：回归覆盖默认模型策略与自动回退、模型列表单快照零滚动读取、未知新模型的选择器识别、工作区路径自动复用、direct 提示词不含脚本/重复报告、`report.txt` 稳定窗口检测、watcher 自动上传一次并收敛、`get_task_status` 默认不重复正文、长报告截断与路径保留、右键粘贴菜单被关闭后自动重试/耗尽报错/查找后关闭重试、四路并发互不串话、并发槽位、UI 设置串行锁、重启恢复；不驱动真实豆包 UI）：
+测试（40 项：回归覆盖默认模型策略与自动回退、模型列表单快照零滚动读取、未知新模型的选择器识别、工作区路径自动复用、direct 提示词不含脚本/重复报告、`report.txt` 稳定窗口检测、watcher 自动上传一次并收敛、`get_task_status` 默认不重复正文、`waitForTask`/`wait_task` 服务端单次阻塞等待与超时且默认不回传正文、长报告截断与路径保留、右键粘贴菜单被关闭后自动重试/耗尽报错/查找后关闭重试、四路并发互不串话、并发槽位、UI 设置串行锁、重启恢复；不驱动真实豆包 UI）：
 
 ```powershell
 npm test
@@ -317,7 +332,7 @@ npm test
 
 - 调用方正在运行时，当前轮不会结束；下一个模型步骤（当前工具调用返回之后）就会消费这条通知并把报告作为 `source.kind = doubao-bridge` 的用户角色消息提交到会话日志。
 - 调用方已经空闲时，`steer` 会像唤醒信号一样开启新轮，不会丢消息。
-- `steer` 不能强行中止一个已经执行中的长阻塞工具调用（例如一条 `Start-Sleep 300`）：消息会先进入 next-step，等该工具调用返回后的下一步立即注入。因此等待方不要把整段等待塞进一个直到超时的阻塞调用，使用短工具步骤或结束本轮等待唤醒即可。
+- `steer` 不能强行中止一个已经执行中的工具调用：消息会先进入 next-step，等该工具调用返回后的下一步立即注入。因此 **不要用 `sleep` 或循环 `get_task_status` 空转等待**；提交后可做其它工作，只剩等待时结束本轮等完成通知唤醒。必须在同一轮拿结果时，只调用一次 `wait_task(job_id, timeout_ms)`（服务端最多等 180 秒）——它返回后的下一步会收到完成通知；若返回 `wait_timed_out: true`，不要循环 `wait_task`，改为结束本轮或继续其它工作。
 - Host 的已投递去重仍然按 `job_id` 生效；旧版本已进入某个会话 `next-turn` 队列的消息仍会按原计划在该轮结束时送达，无法追溯改为 next-step，但重新加载插件后的新完成通知都使用 `steer`。
 
 - **非官方桥**：没有使用豆包的私有 API。它依赖豆包 Windows 客户端当前的中文界面、UIA 控件树和 `工作区 = 豆包项目` 的语义；豆包升级改版后若控件名称变化，需要更新 `server/doubao.mjs` 与 `native/DoubaoUi.cs`。不保证跨版本兼容。
@@ -370,6 +385,9 @@ npm test
 
 21. **Token 用量优化与真实回归（2026-12-23）**：更新 `cordis.patch.yml`（`toolLoading: on-demand`、`catalogDescriptionMaxLength: 80`、Host `maxResultChars: 8000`）后，`set_bundle` 禁用再启用使 Host/MCP 实际重载。重载后首个 `request/header` 只有 `mcp__doubao__load_tools`（359 字符），系统消息为 979 字符说明 + 356 字符目录；相比优化前 4,235 字符工具定义 + 2,200 字符说明，固定前缀降到 1,694 字符（-73.7%）。调用 `load_tools(["delegate_task","get_task_status"])` 返回 `Loaded`，后续请求带这两个工具加加载器，共 2,498 工具字符；`list_models` 实测当前模型为 `Kimi K3.2 Flash / 高`，实时档位为低/高/最高，`default_policy` 仍为 `DeepSeek V4.1 Flash + 高`（未改动默认策略），并顺带把该新模型补入目录、修复未知模型导致“新对话编辑框出现”超时的问题。真实 E2E：仅传 `working_directory=D:\B1_Projects\dsh-ds2doubao`、不传 workspace/model/strength，自动复用工作区 `dsh-ds2doubao` 并选 `DeepSeek V4.1 Flash / 高`；job `dbj_cc7e058c4b6ae747` 只写一次报告到 `.dsh-bridge\dbj_cc7e058c4b6ae747\report.txt`（148 B / 132 字符），`host-audit.log` 记录 `doubao_callback_received`（`04:39:07.308Z`）→`context_injected`（`agent.steer`）→`doubao_callback_injected`，通知真实到达本会话且包含报告文件路径与正文；`get_task_status` 默认 `result:null`、`result_available:true`、`result_chars:132`、`report_path` 正确。E2E 中也发现旧提示词的普通 Markdown 路径会被把 `\.dsh-bridge` 的反斜杠吃掉，现改为行内代码并重新实测通过（首轮 stray 目录已清理，报告副本已放回该任务记录路径）。`npm test` 当时 **35 项全部通过**。
 
-22. **右键粘贴菜单被关闭后的调度恢复（2026-12-23）**：用户指出后台右键粘贴会在屏幕弹出真实菜单，若此时点击其它位置菜单会消失。旧实现只等一次 6 秒，超时后本次 `delegate_task` 失败。新实现 `pasteViaContextMenu()` 每轮重新写剪贴板、右键打开菜单并用最多两次 UIA 快照查找“粘贴”项；找不到或 `invoke` 因菜单消失而抛错时自动重试（默认 4 次），全部耗尽才报明确失败。真实 UI 回归：脚本调用真实豆包窗口的 `pasteViaContextMenu`，在菜单打开后通过 CUA 发送 `Escape` 使其消失（与点击外部同为关闭菜单），第一轮失败日志出现后自动重新右键；`rightClicks` 从一次干扰变为 **2**，最终写入 `PASTE_RETRY_UI_OK` 并成功清空草稿（`inserted:true, cleared:true`）。新增 3 个单测分别覆盖“菜单被关闭后重试”“持续干扰耗尽并明确报错”“查找后、invoke 前菜单消失再重试”；`npm test` 最终 **38 项全部通过**。
+22. **右键粘贴菜单被关闭后的调度恢复（2026-12-23）**：用户指出后台右键粘贴会在屏幕弹出真实菜单，若此时点击其它位置菜单会消失。旧实现只等一次 6 秒，超时后本次 `delegate_task` 失败。新实现 `pasteViaContextMenu()` 每轮重新写剪贴板、右键打开菜单并用最多两次 UIA 快照查找“粘贴”项；找不到或 `invoke` 因菜单消失而抛错时自动重试（默认 4 次），全部耗尽才报明确失败。真实 UI 回归：脚本调用真实豆包窗口的 `pasteViaContextMenu`，在菜单打开后通过 CUA 发送 `Escape` 使其消失（与点击外部同为关闭菜单），第一轮失败日志出现后自动重新右键；`rightClicks` 从一次干扰变为 **2**，最终写入 `PASTE_RETRY_UI_OK` 并成功清空草稿（`inserted:true, cleared:true`）。新增 3 个单测分别覆盖“菜单被关闭后重试”“持续干扰耗尽并明确报错”“查找后、invoke 前菜单消失再重试”；当时 `npm test` 38 项全部通过。
 
-原始证据可从 `state/jobs.json`、`state/host-audit.log`、`state/host-delivered.json`、`state/focus-sampler.log`、`state/focus-sampler2.log`、`examples\acceptance-workspace\result.txt`、`callback-proof.txt`、`model-config-proof.txt`、`quiet-proof.txt`、`minimax-proof.txt`、`steer-proof.txt`、`default-model-proof.txt`、`parallel-long-1.md` 至 `parallel-long-4.md`、`ui-badge-proof.txt`、`ui-badge-squares.txt`、`native-list-proof.txt`、`.dsh-bridge\` 与 `examples/demo-workspace/bridge-e2e.txt` 复核。当前测试命令为 `npm test`，共 38 项。
+23. **GitHub 发布与官方格式打包（2026-12-23，委派豆包）**：任务 `dbj_e3ddb0cf8a16676f` 使用默认 `DeepSeek V4.1 Flash / 高` 完成。独立核验 GitHub 公共仓库 `https://github.com/GaryBeijing/dsh-ds2doubao`（`private=false`、默认分支 `main`）；本地 `origin` 与远端 `refs/heads/main` 均为 `169dc3d21c5d23c2d9819a03d7ed8ab7d63968f6`，工作区 clean，跟踪 42 个文件（含预编译 `bin/DoubaoUi.exe`）。`release/` 生成并忽略 `dsh-doubao-bridge-0.1.0.zip`（106,440 B，SHA-256 `8164b3a5…644e34a`）与 `dsh-doubao-bridge-0.1.0.tgz`（89,213 B，SHA-256 `0317b737…cd20519b`）；zip 解压后为单层官方 bundle 根目录，tgz 为 npm `package/` 结构。豆包在隔离临时 `DSH_HOME` 验证了 Git URL、tgz、ZIP 解压目录三种安装路径，未改动 desktop profile；其过程与细节见 `report.txt` 及下述“发布包与安装”。
+24. **等待方式优化 / `wait_task`（2026-12-23，0.1.1）**：按上一轮讨论实现一次性服务端阻塞等待，避免模型用 sleep/循环 `get_task_status` 空转。`waitForTask()` 在 MCP 进程内按 250ms 读本地回执，最大 180 秒；默认不回传正文（避免与完成通知重复），超时返回 `running` + `wait_timed_out: true`。MCP 说明、`delegate_task` 通知、`get_task_status` 说明、README/locale 已统一为“提交后若只剩等待直接结束本轮，不回轮询；必须同轮才用一次 `wait_task`”。新增 2 个单测（服务端等待 Host 回执成功、超时只返回一次 running），全套 `npm test` **40 项通过**。真实 UI/E2E：在 `desktop` profile 重载 0.1.1 后，仅加载 `delegate_task`/`get_task_status`/`wait_task`，以默认模型提交 job `dbj_872fc479d0c1eb15`；单次 `wait_task` 调用在 `waited_ms=5445` 后返回 `completed`、`result:null`、`result_available:true`，随后完成通知在下一步真实送达正文 `WAIT_TASK_E2E_OK`，验证了“一次阻塞等待 + 通知不丢失且不重复正文”的路径。
+
+原始证据可从 `state/jobs.json`、`state/host-audit.log`、`state/host-delivered.json`、`state/focus-sampler.log`、`state/focus-sampler2.log`、`examples\acceptance-workspace\result.txt`、`callback-proof.txt`、`model-config-proof.txt`、`quiet-proof.txt`、`minimax-proof.txt`、`steer-proof.txt`、`default-model-proof.txt`、`parallel-long-1.md` 至 `parallel-long-4.md`、`ui-badge-proof.txt`、`ui-badge-squares.txt`、`native-list-proof.txt`、`.dsh-bridge\` 与 `examples/demo-workspace/bridge-e2e.txt` 复核。当前测试命令为 `npm test`，共 40 项。

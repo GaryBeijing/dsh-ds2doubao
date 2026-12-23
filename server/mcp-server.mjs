@@ -5,7 +5,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import { DoubaoDriver } from './doubao.mjs'
 
-const VERSION = '0.1.0'
+const VERSION = '0.1.1'
 const driver = new DoubaoDriver()
 
 const instructions = [
@@ -20,7 +20,7 @@ const instructions = [
   '- 模型默认 DeepSeek V4.1 Flash + 高，无需先问或预查。无可用 Flash 时桥接自动回退“自动”且不设思考强度。用户明确指定时直接传 model/reasoning_effort（或 thinking_level），必须照用；仅当用户询问可选模型/档位或选择失败时才调用 list_models。',
   '- 只有用户只要预先准备项目、暂不执行任务时才调用 open_workspace。',
   '',
-  '【结果】delegate_task 立即返回 job_id；完成后桥接会自动把报告注入本会话（运行中在下一步送达，空闲时唤醒），无需轮询或重复提交。只有确需查看状态时才用 get_task_status；默认不重复返回已投递的报告正文。可继续其它工作或结束本轮等待。重要写入/改动请以实际文件为准独立核验；豆包是独立模型，结果不保证正确。',
+  '【结果与等待】delegate_task 立即返回 job_id；完成后桥接会自动把报告注入本会话（运行中在下一步送达，空闲时唤醒），无需轮询或重复提交。本轮还有独立工作就继续做；只剩等待时请直接结束本轮，等完成通知唤醒，**不要用 sleep 或循环调用 get_task_status**。只有必须在同一轮阻塞拿结果时才调用一次 wait_task（默认等 120 秒、最多 180 秒）；一次等不到不要循环重试。默认不重复返回已投递报告的正文。重要写入/改动仍需以实际文件为准独立核验；豆包是独立模型，结果不保证正确。',
 ].join('\n')
 
 const server = new McpServer(
@@ -111,7 +111,7 @@ server.registerTool('open_workspace', {
 
 server.registerTool('delegate_task', {
   title: '委派任务给豆包子智能体',
-  description: '把任务委派给本机豆包桌面子智能体并立即返回 job_id；完成后自动回传报告。\n支持同一项目多对话并行（默认 4 个）。workspace 可省略：working_directory 命中已记录工作区时自动复用；全新项目仍需自行起简洁的 workspace 名并同时传安全绝对路径 working_directory。用户指定的名称/目录必须照用。\nmodel/reasoning_effort 省略时默认 DeepSeek V4.1 Flash + 高；无可用 Flash 自动回退“自动”。用户明确指定时直接传，无需预查模型列表。\n提交后无需轮询或重复提交：运行中会在下一步收到完成通知，空闲时唤醒本会话。',
+  description: '把任务委派给本机豆包桌面子智能体并立即返回 job_id；完成后自动回传报告。\n支持同一项目多对话并行（默认 4 个）。workspace 可省略：working_directory 命中已记录工作区时自动复用；全新项目仍需自行起简洁的 workspace 名并同时传安全绝对路径 working_directory。用户指定的名称/目录必须照用。\nmodel/reasoning_effort 省略时默认 DeepSeek V4.1 Flash + 高；无可用 Flash 自动回退“自动”。用户明确指定时直接传，无需预查模型列表。\n提交后无需轮询或重复提交：运行中会在下一步收到完成通知，空闲时唤醒本会话。若只剩等待请直接结束本轮，不要 sleep/循环查询；必须在同轮等结果时只用一次 wait_task。',
   inputSchema: {
     workspace: z.string().min(1).max(80).optional().describe('豆包项目/工作区名称。用户指定时照用；若 working_directory 已记录到某个工作区可省略并自动复用；新项目必须自行起简洁明确的名称（≤80 字符）并同时传 working_directory。'),
     prompt: z.string().min(1).max(16000).describe('交给豆包独立完成的具体任务，只写本任务特有的目标、对象与验收标准（1–5 句）。角色、工作目录、执行与回写要求由桥接自动拼接，不要复述固定格式或回报协议；依据已有文档时用路径引用而非粘贴全文。'),
@@ -145,36 +145,57 @@ server.registerTool('delegate_task', {
   thinkingLevel: args.thinking_level,
 })))
 
+const taskStatusOutputSchema = {
+  job_id: z.string(),
+  status: z.string(),
+  workspace: z.string(),
+  working_directory: z.string().nullable(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  sent_at: z.string().nullable(),
+  completed_at: z.string().nullable(),
+  model: z.string().nullable(),
+  reasoning_effort: z.string().nullable(),
+  result: z.string().nullable(),
+  result_chars: z.number().nullable(),
+  result_available: z.boolean(),
+  report_path: z.string().nullable(),
+  error: z.string().nullable(),
+  callback_mode: z.string(),
+  notification_state: z.string(),
+  notification_error: z.string().nullable(),
+  notified: z.boolean(),
+}
+
 server.registerTool('get_task_status', {
   title: '查询豆包子任务状态',
-  description: '按 job_id 查询豆包任务状态与是否已注入报告。\n只读，供确需复核时使用，不要轮询。已投递任务默认不重复返回报告正文（返回 result_chars 和 report_path）；确需重读时传 include_result=true。',
+  description: '按 job_id 查询豆包任务状态快照与是否已注入报告。\n只读，不是等待工具；不要轮询或循环查询。需要同轮阻塞等待请用 wait_task。已投递任务默认不重复返回报告正文（返回 result_chars 和 report_path）；确需重读时传 include_result=true。',
   inputSchema: {
     job_id: z.string().regex(/^dbj_[a-z0-9]+$/).describe('delegate_task 返回的任务 ID'),
     include_result: z.boolean().optional().describe('是否返回完整报告正文，默认 false。报告已注入时仅需正文才传 true。'),
   },
-  outputSchema: {
-    job_id: z.string(),
-    status: z.string(),
-    workspace: z.string(),
-    working_directory: z.string().nullable(),
-    created_at: z.string(),
-    updated_at: z.string(),
-    sent_at: z.string().nullable(),
-    completed_at: z.string().nullable(),
-    model: z.string().nullable(),
-    reasoning_effort: z.string().nullable(),
-    result: z.string().nullable(),
-    result_chars: z.number().nullable(),
-    result_available: z.boolean(),
-    report_path: z.string().nullable(),
-    error: z.string().nullable(),
-    callback_mode: z.string(),
-    notification_state: z.string(),
-    notification_error: z.string().nullable(),
-    notified: z.boolean(),
-  },
+  outputSchema: taskStatusOutputSchema,
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, handle(args => driver.getTaskStatus(args.job_id, { includeResult: args.include_result === true })))
+
+server.registerTool('wait_task', {
+  title: '等待豆包子任务完成（单次阻塞等待）',
+  description: '在 MCP 服务端等待 job_id 结束或 timeout_ms 到期，只调用一次、不循环轮询。\n仅当必须在同一轮拿到结果时使用一次；通常 delegate_task 后若没有独立工作，应直接结束本轮，让完成通知自动唤醒，不要 sleep 或循环查询。只是等待状态，不取消、不修改任务；已注入报告的正文默认不重复返回，成功通知仍会由 Host 在下一步送达。',
+  inputSchema: {
+    job_id: z.string().regex(/^dbj_[a-z0-9]+$/).describe('delegate_task 返回的任务 ID'),
+    timeout_ms: z.number().int().min(1000).max(180000).optional().describe('最多阻塞等待的毫秒数，默认 120000、最大 180000（小于工具调用超时）。到期返回 running，不要循环重试。'),
+    include_result: z.boolean().optional().describe('是否返回完整报告正文，默认 false；通知已包含正文时无需传。'),
+  },
+  outputSchema: {
+    ...taskStatusOutputSchema,
+    waited_ms: z.number(),
+    wait_timed_out: z.boolean(),
+  },
+  annotations: { readOnlyHint: true, openWorldHint: false },
+}, handle(args => driver.waitForTask(args.job_id, {
+  timeoutMs: args.timeout_ms,
+  includeResult: args.include_result === true,
+})))
 
 await server.connect(new StdioServerTransport())
 process.stderr.write(`[doubao-mcp] ready v${VERSION}; stateDir=${driver.stateDir}\n`)

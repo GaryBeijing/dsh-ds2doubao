@@ -1401,8 +1401,8 @@ export class DoubaoDriver {
         active_jobs: activeCount,
         max_concurrency: this.maxConcurrent,
         notification: direct
-          ? `已提交；当前在途 ${activeCount}/${this.maxConcurrent}。豆包写完 report.txt 后桥接会自动回传并注入本会话。无需轮询或重复提交；可继续其它工作或结束本轮等待通知。`
-          : '已提交；当前使用界面监视兜底，任务完成前不要并发提交其它任务。完成后会自动注入本会话，无需轮询或重复提交。',
+          ? `已提交；当前在途 ${activeCount}/${this.maxConcurrent}。完成后会自动注入本会话，无需轮询或重复提交。若只剩等待请直接结束本轮，不要 sleep 或循环查询；必须在同轮等待时只用一次 wait_task（≤180 秒）。`
+          : '已提交；当前使用界面监视兜底，任务完成前不要并发提交其它任务。完成后会自动注入本会话，无需轮询或重复提交；若只剩等待请直接结束本轮，不要 sleep 或循环查询。',
       }
       })
     } catch (error) {
@@ -1474,21 +1474,7 @@ export class DoubaoDriver {
     return true
   }
 
-  async getTaskStatus(jobId, { includeResult = false } = {}) {
-    this.ensureResumed()
-    const job = this.getJob(String(jobId || '').trim())
-    if (job.status === 'running') {
-      const record = this.readHostDelivered(job.job_id)
-      if (record) {
-        if (this.completeFromHostRecord(job, record)) {
-          this.logger(`任务 ${job.job_id} 已从 Host 投递回执核对为 ${job.status}。`)
-          this.activeJobIds.delete(job.job_id)
-        }
-      } else if (!this.watches.has(job.job_id)) {
-        this.activeJobIds.add(job.job_id)
-        void this.watchJob(job.job_id)
-      }
-    }
+  taskStatus(job, { includeResult = false } = {}) {
     const status = this.publicJob(job)
     const hasResult = typeof status.result === 'string'
     const injected = status.notified || status.notification_state === 'delivered' || status.notification_state === 'queued'
@@ -1496,6 +1482,59 @@ export class DoubaoDriver {
     status.result_chars = hasResult ? status.result.length : null
     status.report_path = job.callback?.report_path || null
     if (hasResult && injected && !includeResult) status.result = null
+    return status
+  }
+
+  reconcileRunningJob(job) {
+    if (job.status !== 'running') return false
+    const record = this.readHostDelivered(job.job_id)
+    if (record) {
+      if (this.completeFromHostRecord(job, record)) {
+        this.logger(`任务 ${job.job_id} 已从 Host 投递回执核对为 ${job.status}。`)
+        this.activeJobIds.delete(job.job_id)
+        return true
+      }
+      return false
+    }
+    if (!this.watches.has(job.job_id)) {
+      this.activeJobIds.add(job.job_id)
+      void this.watchJob(job.job_id)
+    }
+    return false
+  }
+
+  async getTaskStatus(jobId, { includeResult = false } = {}) {
+    this.ensureResumed()
+    const job = this.getJob(String(jobId || '').trim())
+    this.reconcileRunningJob(job)
+    return this.taskStatus(job, { includeResult })
+  }
+
+  // One bounded, server-side wait for callers that truly must stay inside the
+  // same model turn. The MCP process checks the local delivery receipt here, so
+  // the model emits no sleep/get_task_status loop while waiting. Normal callers
+  // should end their turn after delegate_task and let Host's steer wake them.
+  async waitForTask(jobId, { timeoutMs = 120000, includeResult = false } = {}) {
+    this.ensureResumed()
+    const job = this.getJob(String(jobId || '').trim())
+    const requested = Number(timeoutMs)
+    const timeout = Math.max(1000, Math.min(180000, Number.isFinite(requested) && requested > 0 ? requested : 120000))
+    const started = Date.now()
+    const deadline = started + timeout
+    let waitTimedOut = false
+    while (true) {
+      this.reconcileRunningJob(job)
+      if (!['sending', 'running'].includes(job.status)) break
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) { waitTimedOut = true; break }
+      await sleep(Math.min(250, remaining))
+    }
+    const status = this.taskStatus(job, { includeResult })
+    // wait_task's report always arrives through Host's completion notice. Do
+    // not duplicate the body here unless the caller explicitly asks for it.
+    if (!includeResult) status.result = null
+    status.waited_ms = Date.now() - started
+    status.wait_timed_out = waitTimedOut
     return status
   }
 

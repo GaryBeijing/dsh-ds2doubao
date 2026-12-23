@@ -432,3 +432,53 @@ test('get_task_status still returns a report that has not been injected yet', ()
     assert.equal(status.result_available, true)
   })
 }))
+
+test('waitForTask blocks server-side until the Host delivery receipt arrives', () => withDriver(async driver => {
+  const id = 'dbj_waitreceipt1234'
+  driver.jobs[id] = {
+    job_id: id, status: 'running', workspace: '验收项目', working_directory: 'D:\\work\\acceptance',
+    prompt: '等待回执测试', created_at: '2026-12-23T00:00:00.000Z', updated_at: '2026-12-23T00:00:00.000Z',
+    result: null, baseline: { version: 2 },
+    callback: { mode: 'direct', report_path: 'D:\\work\\acceptance\\.dsh-bridge\\dbj_waitreceipt1234\\report.txt' },
+    notification: { state: 'pending', attempts: 0, error: null },
+  }
+  driver.watchJob = async () => {}
+  const receipt = setTimeout(() => {
+    fs.writeFileSync(path.join(driver.stateDir, 'host-delivered.json'), JSON.stringify({
+      [id]: {
+        sessionId: 'session-wait', deliveredAt: '2026-12-23T00:00:01.000Z', completedAt: '2026-12-23T00:00:00.900Z',
+        status: 'completed', via: 'doubao_callback', messageId: 'message-wait', result: '等待得到的报告', error: null,
+      },
+    }))
+  }, 80)
+  try {
+    const status = await driver.waitForTask(id, { timeoutMs: 2000 })
+    assert.equal(status.status, 'completed')
+    assert.equal(status.wait_timed_out, false)
+    assert.ok(status.waited_ms >= 50)
+    assert.equal(status.notification_state, 'delivered')
+    assert.equal(status.result, null, 'already-injected report is omitted by default')
+    assert.equal(status.result_available, true)
+    assert.equal(status.result_chars, '等待得到的报告'.length)
+    assert.equal(status.report_path, 'D:\\work\\acceptance\\.dsh-bridge\\dbj_waitreceipt1234\\report.txt')
+    assert.equal(driver.activeJobs().length, 0)
+  } finally {
+    clearTimeout(receipt)
+  }
+}))
+
+test('waitForTask returns the running status once when its timeout expires', () => withDriver(async driver => {
+  const id = 'dbj_waittimeout1234'
+  driver.jobs[id] = {
+    job_id: id, status: 'running', workspace: '验收项目', prompt: '等待超时测试',
+    created_at: '2026-12-23T00:00:00.000Z', updated_at: '2026-12-23T00:00:00.000Z', result: null,
+    callback: { mode: 'direct' }, notification: { state: 'pending', attempts: 0, error: null },
+  }
+  driver.watchJob = async () => {}
+  const status = await driver.waitForTask(id, { timeoutMs: 1000 })
+  assert.equal(status.status, 'running')
+  assert.equal(status.wait_timed_out, true)
+  assert.ok(status.waited_ms >= 900)
+  assert.equal(status.result, null)
+  assert.equal(status.result_available, false)
+}))

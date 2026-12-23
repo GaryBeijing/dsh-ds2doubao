@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-doubao-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Drive the local Windows Doubao desktop app as a DSH sub-agent through MCP: automatic workspace routing and reuse by recorded directory, DeepSeek Flash-high default model policy, parallel project conversations, direct report.txt writeback watched and posted back by the bridge, a “豆包任务” session activity badge in the DSH header, and completion notifications injected back into DSH.",
   "icon": "./icon.svg",
